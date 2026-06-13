@@ -1,204 +1,97 @@
 # pg-stream
 
-> Exploring massively parallel PostgreSQL snapshot extraction, streaming, and restore using MVCC primitives.
+> A research project for snapshot-consistent, massively parallel PostgreSQL data movement.
 
-## Overview
+## What This Is
 
-`pg-stream` is an experimental systems engineering project investigating whether PostgreSQL's internal storage primitives can be leveraged to build a highly parallel backup, restore, and streaming engine.
+`pg-stream` explores whether PostgreSQL storage primitives can be combined into a practical engine for large-scale backup, restore, and streaming workflows.
 
-Traditional PostgreSQL backup approaches are constrained by logical table-level processing and limited parallelization opportunities. While PostgreSQL provides excellent consistency guarantees through MVCC, there is no native byte-offset abstraction equivalent to filesystem-based partitioning.
+The core idea is simple: PostgreSQL already gives us MVCC snapshots, CTIDs, page layout, WAL, and replication protocols. The open question is whether those primitives can be composed into a faster, safer, more parallel data movement layer than the default table-oriented backup model.
 
-This project explores whether physical tuple identifiers (CTIDs), MVCC snapshots, WAL streams, and distributed worker coordination can be combined to enable:
+This repository is intentionally split into two tracks:
 
-* Parallel snapshot extraction
-* Deterministic data partitioning
-* Incremental change streaming
-* Fault-tolerant restore pipelines
-* Distributed execution models
-* High-throughput data movement across PostgreSQL clusters
+* `go/` for the first working prototype and orchestration layer
+* `rust/` for later high-throughput parsing and streaming experiments
 
----
+## Why It Exists
 
-## Motivation
+The immediate motivation is enterprise backup and restore at TB scale.
 
-Large PostgreSQL deployments often encounter challenges when:
+Large PostgreSQL clusters tend to hit the same limits:
 
-* Backing up multi-terabyte tables
-* Restoring large datasets
-* Migrating data between clusters
-* Building high-throughput CDC pipelines
-* Replaying data across distributed environments
+* `pg_dump` parallelizes by object, not by intra-table storage ranges
+* large relations become the bottleneck
+* restore time is often too slow for realistic recovery targets
+* memory and streaming overhead become visible at scale
 
-Current tooling is robust and battle-tested, but there is still room to explore whether lower-level storage primitives can unlock new parallelization strategies.
+`pg-stream` is an attempt to build a cleaner primitive underneath that workflow:
 
-The central question of this project is:
+> freeze a consistent snapshot, split a relation into safe physical partitions, scan those partitions in parallel, and later merge in WAL-backed changes where needed.
 
-> Can PostgreSQL's storage internals be used as a foundation for a snapshot-consistent, massively parallel data movement engine without modifying PostgreSQL itself?
+## MVP Direction
 
----
+The first prototype should prove one thing before anything else:
 
-## Research Areas
+**Can a single PostgreSQL table be decomposed into snapshot-consistent page or CTID ranges and scanned in parallel without missing or duplicating rows?**
 
-### MVCC Snapshot Consistency
+If that works, the project can expand into:
 
-Investigating how multiple workers can operate concurrently while observing the same consistent database snapshot.
+* parallel export
+* deterministic restore
+* WAL integration
+* CDC bootstrap
+* distributed worker coordination
 
-Topics:
+## Working Hypotheses
 
-* Snapshot isolation
-* Transaction visibility
-* xmin / xmax semantics
-* Consistent reads across workers
+The current research model is:
 
-### CTID-Based Partitioning
+* `CTID` is a useful experimental partition hint, but not a final correctness boundary
+* heap pages are a stronger physical unit for partitioning
+* exported snapshots are the consistency anchor
+* WAL is the correctness and incremental-update layer
 
-Exploring whether CTIDs can act as a physical partitioning primitive.
-
-Topics:
-
-* Heap page traversal
-* Tuple locality
-* CTID ranges
-* Worker partition boundaries
-
-### WAL Integration
-
-Investigating how snapshot extraction can be combined with WAL replay to create continuous streaming pipelines.
-
-Topics:
-
-* Logical decoding
-* WAL boundaries
-* Incremental synchronization
-* Change capture
-
-### Parallel Restore
-
-Researching methods for rebuilding datasets in parallel while preserving consistency guarantees.
-
-Topics:
-
-* Worker scheduling
-* Dependency ordering
-* Failure recovery
-* Validation strategies
-
-### Distributed Coordination
-
-Long-term exploration of distributed execution models.
-
-Topics:
-
-* Worker leasing
-* Checkpointing
-* Fault tolerance
-* Consensus mechanisms
-
----
-
-## Architecture (Conceptual)
+## Repository Layout
 
 ```text
-                 PostgreSQL Cluster
-                         │
-                         ▼
-                MVCC Snapshot (T0)
-                         │
-        ┌────────────────┼────────────────┐
-        │                │                │
-        ▼                ▼                ▼
-    Worker 1         Worker 2         Worker N
-  CTID Range A    CTID Range B    CTID Range N
-        │                │                │
-        └────────────────┼────────────────┘
-                         │
-                         ▼
-                 Stream Aggregator
-                         │
-                         ▼
-                  Storage / Network
-                         │
-                         ▼
-                  Restore Pipeline
+pg-stream/
+├── README.md
+├── go/
+│   ├── cmd/
+│   │   ├── coordinator/
+│   │   └── worker/
+│   ├── internal/
+│   │   ├── pg/
+│   │   ├── scan/
+│   │   └── snapshot/
+│   └── go.mod
+└── rust/
 ```
 
----
+## Go Prototype Shape
 
-## Initial Research Questions
+The Go scaffold is split into three responsibilities:
 
-1. Can CTIDs act as stable partitioning boundaries?
+* `cmd/coordinator`: plans a snapshot, builds partitions, and assigns work
+* `cmd/worker`: receives a partition and executes the scan
+* `internal/*`: shared types for PostgreSQL metadata, snapshot state, and scan partitioning
 
-2. How do HOT updates affect CTID-based extraction?
+This keeps the first implementation small enough to validate the idea before adding WAL replay, restore orchestration, or distributed coordination.
 
-3. Can heap pages be scanned independently while preserving snapshot consistency?
+## Research Questions
 
-4. What are the visibility guarantees required across workers?
-
-5. How can WAL records be merged with snapshot partitions?
-
-6. What restore ordering constraints exist?
-
-7. What is the theoretical speedup compared to pg_dump?
-
-8. What are the failure modes during extraction and restore?
-
-9. Can the architecture operate across multiple nodes?
-
-10. Which portions benefit most from Rust versus Go?
-
----
-
-## Technology Exploration
-
-Potential areas of investigation:
-
-### PostgreSQL
-
-* MVCC
-* CTIDs
-* Heap storage
-* WAL
-* Logical decoding
-* Replication internals
-
-### Go
-
-* Worker orchestration
-* Network services
-* Distributed coordination
-* Control plane development
-
-### Rust
-
-* High-performance data processing
-* Streaming engines
-* Storage primitives
-* Memory-safe systems programming
-
----
+1. Can CTID-based slicing produce complete and duplicate-free scans under a fixed snapshot?
+2. How do HOT updates affect physical partition boundaries?
+3. When should the model switch from CTID ranges to page ranges?
+4. How much speedup is realistic versus a single `COPY` or `pg_dump` path?
+5. What is the first correctness failure mode under concurrent writes?
+6. How should WAL be merged into the base snapshot stream?
 
 ## Current Status
 
-Research Phase
+This repository is in the research-and-prototype phase.
 
-No production implementation exists.
-
-This repository currently serves as:
-
-* A research notebook
-* An architecture workspace
-* A benchmark collection
-* A prototype playground
-
----
-
-## Long-Term Vision
-
-Build a deep understanding of PostgreSQL internals and evaluate whether storage-level primitives can enable a new class of parallel data movement systems.
-
-Even if the final architecture proves impractical, the goal is to document the experiments, trade-offs, and lessons learned along the way.
-
----
+The goal is to document the architecture, prove the first scanning primitive in Go, and only then expand into restore and streaming work.
 
 ## License
 
