@@ -1,77 +1,47 @@
 package scan
 
-import "fmt"
+import (
+	"context"
+	"fmt"
 
-type Mode string
-
-const (
-	ModePage Mode = "page"
-	ModeCTID Mode = "ctid"
+	"github.com/jackc/pgx/v5"
 )
 
 type Partition struct {
-	Relation  string
-	Mode      Mode
-	StartPage int
-	EndPage   int
-	StartCTID string
-	EndCTID   string
+	StartBlock uint32
+	EndBlock   uint32
 }
 
-type Plan struct {
-	Relation   string
-	Partitions []Partition
-}
+// PlanPartitions finds the size of the table and splits it into partitions of block size.
+func PlanPartitions(ctx context.Context, tx pgx.Tx, tableName string, blocksPerPartition uint32) ([]Partition, error) {
+	var relationSize int64
+	var blockSize int64
 
-func NewPlan(relation string, partitions []Partition) Plan {
-	return Plan{Relation: relation, Partitions: partitions}
-}
-
-func BuildPagePartitions(relation string, pages int, workers int) []Partition {
-	if pages <= 0 || workers <= 0 {
-		return nil
+	// Get total relation size and the current block size (usually 8192)
+	query := fmt.Sprintf("SELECT pg_relation_size('%s'), current_setting('block_size')::int", tableName)
+	err := tx.QueryRow(ctx, query).Scan(&relationSize, &blockSize)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get relation size: %w", err)
 	}
 
-	chunk := pages / workers
-	if pages%workers != 0 {
-		chunk++
-	}
-	if chunk < 1 {
-		chunk = 1
-	}
+	totalBlocks := uint32(relationSize / blockSize)
+	var partitions []Partition
 
-	partitions := make([]Partition, 0, workers)
-	for start := 0; start < pages; start += chunk {
-		end := start + chunk
-		if end > pages {
-			end = pages
+	for i := uint32(0); i < totalBlocks; i += blocksPerPartition {
+		end := i + blocksPerPartition - 1
+		if end >= totalBlocks {
+			end = totalBlocks - 1
 		}
-
 		partitions = append(partitions, Partition{
-			Relation:  relation,
-			Mode:      ModePage,
-			StartPage: start,
-			EndPage:   end,
+			StartBlock: i,
+			EndBlock:   end,
 		})
 	}
 
-	return partitions
-}
-
-func BuildCTIDPartitions(relation string, startPage int, endPage int, workers int) []Partition {
-	if workers <= 0 || endPage <= startPage {
-		return nil
+	// If table is empty, return at least one partition for block 0
+	if len(partitions) == 0 {
+		partitions = append(partitions, Partition{StartBlock: 0, EndBlock: 0})
 	}
 
-	pageCount := endPage - startPage
-	partitions := BuildPagePartitions(relation, pageCount, workers)
-	for index := range partitions {
-		partitions[index].Mode = ModeCTID
-		partitions[index].StartCTID = fmt.Sprintf("(%d,1)", partitions[index].StartPage+startPage)
-		partitions[index].EndCTID = fmt.Sprintf("(%d,1)", partitions[index].EndPage+startPage)
-		partitions[index].StartPage += startPage
-		partitions[index].EndPage += startPage
-	}
-
-	return partitions
+	return partitions, nil
 }
