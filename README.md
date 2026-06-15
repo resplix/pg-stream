@@ -93,6 +93,29 @@ This repository is in the research-and-prototype phase.
 
 The goal is to document the architecture, prove the first scanning primitive in Go, and only then expand into restore and streaming work.
 
+## Running and Testing Locally
+
+If you are using WSL or Linux, you can easily spin up a local PostgreSQL instance and test the Go streaming prototype.
+
+### 1. Start the Database
+We provide a `docker-compose` setup that stands up a Postgres 16 instance and automatically seeds it with 100,000 rows of test data.
+
+```bash
+cd docker
+docker compose up -d
+```
+
+### 2. Run the Go Prototype
+Once the database is ready, navigate to the `go` directory, fetch the dependencies, and run the coordinator.
+
+```bash
+cd ../go
+go mod tidy
+go run ./cmd/coordinator "postgres://stream_user:stream_password@localhost:5432/stream_db" test_data
+```
+
+You should see the coordinator dynamically slice the `test_data` table into page-range partitions, spin up worker goroutines, and stream the snapshot-consistent rows directly into a `test_data_backup.jsonl` file on disk.
+
 ## License
 
 MIT
