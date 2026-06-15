@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"sync"
 	"time"
 
@@ -69,30 +69,81 @@ In the coordinator/main.go example, the code uses os.Args[1] and os.Args[2] to a
 
 	log.Printf("Planned %d partitions (Blocks per partition: %d)", len(partitions), blocksPerPartition)
 
-	// 3. Dispatch Workers
+	// 3. Setup Streaming Pipeline
 	start := time.Now()
-	var wg sync.WaitGroup
 
+	// Open the backup file
+	outFile := fmt.Sprintf("%s_backup.jsonl", tableName)
+	file, err := os.Create(outFile)
+	if err != nil {
+		log.Fatalf("Failed to create backup file: %v", err)
+	}
+	defer file.Close()
+
+	// Channel to collect JSON-encoded rows from workers
+	results := make(chan []byte, 1000)
+	writerDone := make(chan struct{})
+
+	// File Writer Goroutine
+	go func() {
+		for b := range results {
+			file.Write(b)
+			file.WriteString("\n")
+		}
+		close(writerDone)
+	}()
+
+	// 4. Dispatch Worker Goroutines
+	var wg sync.WaitGroup
 	for i, part := range partitions {
 		wg.Add(1)
 		go func(p scan.Partition, workerID int) {
 			defer wg.Done()
+			log.Printf("Worker %d starting (Blocks %d-%d)...", workerID, p.StartBlock, p.EndBlock)
 			
-			// Build worker command. We use `go run` so we don't have to pre-build during dev.
-			cmd := exec.CommandContext(ctx, "go", "run", "./cmd/worker",
-				dbURL, tableName, snapshotID, 
-				fmt.Sprint(p.StartBlock), fmt.Sprint(p.EndBlock),
-			)
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-
-			log.Printf("Dispatching Worker %d (Blocks %d-%d)...", workerID, p.StartBlock, p.EndBlock)
-			if err := cmd.Run(); err != nil {
-				log.Printf("Worker %d failed: %v", workerID, err)
+			// Each worker needs its own connection
+			wConn, err := pgx.Connect(ctx, dbURL)
+			if err != nil {
+				log.Printf("Worker %d failed to connect: %v", workerID, err)
+				return
 			}
+			defer wConn.Close(ctx)
+
+			// Join the snapshot
+			wTx, err := snapshot.SetSnapshot(ctx, wConn, snapshotID)
+			if err != nil {
+				log.Printf("Worker %d failed to set snapshot: %v", workerID, err)
+				return
+			}
+			defer wTx.Rollback(ctx)
+
+			query := fmt.Sprintf("SELECT * FROM %s WHERE ctid >= '(%d, 0)' AND ctid <= '(%d, 65535)'", tableName, p.StartBlock, p.EndBlock)
+			rows, err := wTx.Query(ctx, query)
+			if err != nil {
+				log.Printf("Worker %d query failed: %v", workerID, err)
+				return
+			}
+			defer rows.Close()
+
+			rowCount := 0
+			for rows.Next() {
+				vals, err := rows.Values()
+				if err == nil {
+					b, _ := json.Marshal(vals)
+					results <- b
+					rowCount++
+				}
+			}
+			if err := rows.Err(); err != nil {
+				log.Printf("Worker %d row iteration error: %v", workerID, err)
+			}
+			log.Printf("Worker %d completed: %d rows", workerID, rowCount)
 		}(part, i)
 	}
 
 	wg.Wait()
-	log.Printf("Coordinator completed all %d partitions in %v", len(partitions), time.Since(start))
+	close(results) // Tell the writer no more rows are coming
+	<-writerDone   // Wait for the writer to finish flushing to disk
+
+	log.Printf("Coordinator completed backup to %s in %v", outFile, time.Since(start))
 }
