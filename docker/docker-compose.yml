@@ -1,19 +1,58 @@
-version: '3.8'
+# pg-stream test harness
+# Two PostgreSQL 16 instances: source (5432) and target (5433).
+#
+# Source is configured for logical replication.
+# Target is a plain empty instance — the migration target.
+#
+# Usage:
+#   docker compose up -d
+#   bash test/setup-dvdrental.sh
+#   go run pg-stream/cmd/pg-stream migrate --source ... --target ...
 
 services:
-  postgres:
+
+  pg-source:
     image: postgres:16
-    container_name: pg-stream-db
+    container_name: pg-source
     environment:
-      POSTGRES_USER: stream_user
-      POSTGRES_PASSWORD: stream_password
-      POSTGRES_DB: stream_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: test
+      POSTGRES_DB: dvdrental
     ports:
       - "5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
-    command: ["postgres", "-c", "wal_level=logical"]
+      - pg_source_data:/var/lib/postgresql/data
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d dvdrental"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pg-target:
+    image: postgres:16
+    container_name: pg-target
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: test
+      POSTGRES_DB: dvdrental
+    ports:
+      - "5433:5432"
+    volumes:
+      - pg_target_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d dvdrental"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
 volumes:
-  pgdata:
+  pg_source_data:
+  pg_target_data:
