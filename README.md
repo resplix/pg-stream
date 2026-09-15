@@ -1,6 +1,8 @@
 # pg-stream
 
-> A research project for snapshot-consistent, massively parallel PostgreSQL data movement.
+> Verifiable Change Data Capture for PostgreSQL — CTID-sharded snapshots,
+> per-shard crash-resumable checkpoints, WAL logical replication, and Merkle
+> integrity proofs.  Go prototype → Rust production port.
 
 ## What This Is
 
