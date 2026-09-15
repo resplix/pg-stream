@@ -95,28 +95,146 @@ This repository is in the research-and-prototype phase.
 
 The goal is to document the architecture, prove the first scanning primitive in Go, and only then expand into restore and streaming work.
 
-## Running and Testing Locally
+---
 
-If you are using WSL or Linux, you can easily spin up a local PostgreSQL instance and test the Go streaming prototype.
+## Quickstart — Phase 1 (Go Prototype)
 
-### 1. Start the Database
-We provide a `docker-compose` setup that stands up a Postgres 16 instance and automatically seeds it with 100,000 rows of test data.
+### Prerequisites
+
+- Docker + Docker Compose
+- Go 1.21+
+- `pg_restore`, `psql`, `curl` (for dataset setup)
+
+### 1. Start source + target PostgreSQL
 
 ```bash
 cd docker
 docker compose up -d
 ```
 
-### 2. Run the Go Prototype
-Once the database is ready, navigate to the `go` directory, fetch the dependencies, and run the coordinator.
+This starts two PostgreSQL 16 instances:
+- `pg-source` on port **5432** — logical replication enabled (`wal_level=logical`)
+- `pg-target` on port **5433** — migration destination
+
+### 2. Load the dvdrental dataset
 
 ```bash
-cd ../go
-go mod tidy
-go run ./cmd/coordinator "postgres://stream_user:stream_password@localhost:5432/stream_db" test_data
+bash test/setup-dvdrental.sh
 ```
 
-You should see the coordinator dynamically slice the `test_data` table into page-range partitions, spin up worker goroutines, and stream the snapshot-consistent rows directly into a `test_data_backup.jsonl` file on disk.
+Downloads the dvdrental sample database (~3 MB), restores it into `pg-source`,
+creates a publication for WAL streaming, and mirrors the schema to `pg-target`.
+
+### 3. Run the migration
+
+```bash
+cd go
+go run ./cmd/pg-stream migrate \
+  --source "postgres://postgres:test@localhost:5432/dvdrental" \
+  --target "postgres://postgres:test@localhost:5433/dvdrental" \
+  --shards 10 \
+  --workers 4 \
+  --checkpoint-dir ./checkpoints
+```
+
+### 4. Verify data integrity
+
+```bash
+go run ./cmd/pg-stream verify \
+  --source "postgres://postgres:test@localhost:5432/dvdrental" \
+  --target "postgres://postgres:test@localhost:5433/dvdrental"
+```
+
+Expected output:
+```
+TABLE                           SRC_ROWS   DST_ROWS  ROWS_OK   SUM_OK
+-----------------------------------------------------------------------
+actor                               200        200       ✓         ✓
+address                             603        603       ✓         ✓
+category                             16         16       ✓         ✓
+city                                600        600       ✓         ✓
+...
+```
+
+### 5. Stream WAL changes
+
+```bash
+go run ./cmd/pg-stream wal-stream \
+  --source "postgres://postgres:test@localhost:5432/dvdrental" \
+  --publication dvdrental_pub \
+  --slot pg_stream_slot
+```
+
+### 6. Run unit tests (no database required)
+
+```bash
+cd go
+go test ./internal/... -v
+```
+
+### 7. Run the full end-to-end test
+
+```bash
+cd go && go build -o pg-stream ./cmd/pg-stream
+cd ..
+bash test/test-migration.sh ./go/pg-stream
+```
+
+---
+
+## Repository Layout
+
+```
+pg-stream/
+├── README.md
+├── docker/
+│   └── docker-compose.yml        # source (5432) + target (5433) PostgreSQL 16
+├── go/
+│   ├── cmd/
+│   │   ├── coordinator/          # original prototype (reference)
+│   │   └── pg-stream/            # Phase 1 CLI: migrate | wal-stream | verify
+│   ├── internal/
+│   │   ├── ctid/                 # CTID type, Parse/String, block range helpers
+│   │   ├── shard/                # Shard planner + atomic JSON checkpoints
+│   │   ├── migrate/              # Migrator, verifier, SHA-256 Merkle tree
+│   │   ├── wal/                  # Logical replication decoder (pglogrepl)
+│   │   ├── pg/                   # Connection helpers + system catalog queries
+│   │   └── snapshot/             # MVCC snapshot export/import
+│   └── go.mod
+├── test/
+│   ├── setup-dvdrental.sh        # download + load dvdrental
+│   └── test-migration.sh         # end-to-end: migrate → verify → crash resume
+└── docs/
+    └── postgres-internals.md     # CTID, WAL, proto_version matrix, compatibility
+```
+
+---
+
+## Key Design Decisions
+
+| Decision | Rationale |
+|---|---|
+| CTID sharding (not row-id) | Physical I/O locality; no index required |
+| MVCC snapshot export | All shards see the same consistent state |
+| Per-shard JSON checkpoints | Atomic write-rename; crash → resume in O(last_batch) |
+| SHA-256 Merkle tree | Tamper-evident batch proofs without re-reading source |
+| `pglogrepl` for WAL | Native Go, proto_version 1–4, keepalive handling |
+| proto_version auto-negotiation | Supports PG 13–17 out of the box |
+
+---
+
+## Documentation
+
+[`docs/postgres-internals.md`](docs/postgres-internals.md) covers:
+
+- **CTID** — format, physical storage, UPDATE/VACUUM behaviour, petabyte scale math
+- **WAL** — LSN, segments, logical decoding pipeline
+- **Logical Replication Protocol** — proto_version 1–4 message types, slot lifecycle
+- **Version Compatibility Matrix** — feature availability per PG version, backup/restore rules (physical vs logical vs pg-stream)
+- **Checkpointing** — atomic write model, failure recovery walkthrough
+- **Merkle Verification** — tree construction, BatchHasher, planned target-side verification
+
+---
 
 ## License
 
