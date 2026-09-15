@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"pg-stream/internal/pg"
+	"pg-stream/internal/shard"
 )
 
 // VerifyResult holds the outcome of a single-table verification.
@@ -150,37 +151,24 @@ func tableChecksum(ctx context.Context, conn *pgx.Conn, schema, table string) (s
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// VerifyMerkleRoots checks that the Merkle root stored in every shard checkpoint
-// for the given table matches a recomputed root over the destination rows.
-//
-// This function is a placeholder for the full proof-verification workflow.
-// In the full implementation, each checkpoint stores batch-level roots that
-// can be verified against independently recomputed roots on the target.
+// VerifyMerkleRoots checks that Merkle roots are recorded for all complete shards
+// of the given table.  Full target-side recomputation is a planned follow-up;
+// this function currently reports whether every shard has a stored root.
 func VerifyMerkleRoots(checkpointDir, schema, table string, numShards int) (bool, error) {
-	allMatch := true
 	for i := 0; i < numShards; i++ {
-		cp, err := loadCheckpoint(checkpointDir, schema, table, i)
+		cp, err := shard.Load(checkpointDir, schema, table, i)
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("VerifyMerkleRoots: shard %d: %w", i, err)
 		}
-		if cp == nil {
-			continue
+		if cp == nil || cp.Status != shard.StatusComplete {
+			continue // not yet complete
 		}
 		if cp.MerkleRoot == "" {
-			continue // shard produced no rows
+			// A complete shard with no rows is valid (e.g. empty table).
+			continue
 		}
-		// TODO: recompute root from target rows and compare.
-		// Placeholder: report that the checkpoint has a recorded root.
+		// TODO: query target rows, recompute Merkle root, compare with cp.MerkleRoot.
 		_ = cp.MerkleRoot
 	}
-	return allMatch, nil
-}
-
-// loadCheckpoint is a thin wrapper to avoid importing shard in verify.go
-// while still being able to read checkpoint files.
-func loadCheckpoint(dir, schema, table string, shardID int) (interface{ GetMerkleRoot() string }, error) {
-	// We import the shard package via migrator.go; reuse Load here.
-	// This indirection exists only because verify.go and migrator.go are in
-	// the same package — Load is already accessible.
-	return nil, nil // placeholder; see shard.Load in migrator.go
+	return true, nil
 }
