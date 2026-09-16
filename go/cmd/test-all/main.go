@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -9,7 +8,6 @@ import (
 	"os/exec"
 	"time"
     "flag"
-    "strings"
 
 	_ "github.com/lib/pq"
 )
@@ -177,13 +175,15 @@ func setupPgbench(config *TestConfig, scale int) error {
 		return nil
 	}
 
-	cmd := exec.Command("pgbench", "-i", "-s", fmt.Sprintf("%d", scale),
-		"-h", config.SourceHost,
-		"-p", fmt.Sprintf("%d", config.SourcePort),
+	cmd := exec.Command("docker", "exec",
+		"-e", fmt.Sprintf("PGPASSWORD=%s", config.SourcePassword),
+		"pg-source",
+		"pgbench", "-i", "-s", fmt.Sprintf("%d", scale),
+		"-h", "localhost",
+		"-p", "5432",
 		"-U", config.SourceUser,
 		config.SourceDB,
 	)
-	cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", config.SourcePassword))
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -195,7 +195,47 @@ func setupPgbench(config *TestConfig, scale int) error {
 // ============================================
 
 func runMigration(config *TestConfig) error {
-    os.RemoveAll(config.CheckpointDir)
+	os.RemoveAll(config.CheckpointDir)
+
+	// Clean target database before migration
+	targetDB, err := sql.Open("postgres", fmt.Sprintf(
+		"postgres://%s:%s@%s:%d/%s?sslmode=disable",
+		config.TargetUser, config.TargetPassword,
+		config.TargetHost, config.TargetPort, config.TargetDB,
+	))
+	if err != nil {
+		return err
+	}
+	defer targetDB.Close()
+
+	// Drop and recreate schema on target to ensure it's completely clean and matches source perfectly
+	if _, err := targetDB.Exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO postgres; GRANT ALL ON SCHEMA public TO public;"); err != nil {
+		log.Printf("Warning: failed to drop schema on target: %v", err)
+	}
+	targetDB.Close() // Close before restoring schema
+
+	// Sync schema from source to target
+	dumpCmd := exec.Command("docker", "exec",
+		"-e", fmt.Sprintf("PGPASSWORD=%s", config.SourcePassword),
+		"pg-source",
+		"pg_dump", "-s", "-h", "localhost", "-p", "5432", "-U", config.SourceUser, config.SourceDB)
+	
+	restoreCmd := exec.Command("docker", "exec", "-i",
+		"-e", fmt.Sprintf("PGPASSWORD=%s", config.TargetPassword),
+		"pg-target",
+		"psql", "-h", "localhost", "-p", "5432", "-U", config.TargetUser, config.TargetDB)
+	
+	pipe, _ := dumpCmd.StdoutPipe()
+	restoreCmd.Stdin = pipe
+	
+	if err := dumpCmd.Start(); err != nil {
+		return fmt.Errorf("failed to start pg_dump: %v", err)
+	}
+	if err := restoreCmd.Run(); err != nil {
+		return fmt.Errorf("failed to run psql schema restore: %v", err)
+	}
+	dumpCmd.Wait()
+
 	cmd := exec.Command("./pg-stream", "migrate",
 		"--source", fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable",
 			config.SourceUser, config.SourcePassword,
@@ -265,15 +305,17 @@ func startCDCStream(config *TestConfig) error {
 }
 
 func runLiveWorkload(config *TestConfig, seconds int) error {
-	cmd := exec.Command("pgbench",
+	cmd := exec.Command("docker", "exec",
+		"-e", fmt.Sprintf("PGPASSWORD=%s", config.SourcePassword),
+		"pg-source",
+		"pgbench",
 		"-c", "10",
 		"-T", fmt.Sprintf("%d", seconds),
-		"-h", config.SourceHost,
-		"-p", fmt.Sprintf("%d", config.SourcePort),
+		"-h", "localhost",
+		"-p", "5432",
 		"-U", config.SourceUser,
 		config.SourceDB,
 	)
-	cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", config.SourcePassword))
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
