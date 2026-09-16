@@ -1,58 +1,104 @@
-# pg-stream test harness
-# Two PostgreSQL 16 instances: source (5432) and target (5433).
-#
-# Source is configured for logical replication.
-# Target is a plain empty instance — the migration target.
-#
-# Usage:
-#   docker compose up -d
-#   bash test/setup-dvdrental.sh
-#   go run pg-stream/cmd/pg-stream migrate --source ... --target ...
+version: '3.8'
 
 services:
-
   pg-source:
     image: postgres:16
     container_name: pg-source
     environment:
-      POSTGRES_USER: postgres
       POSTGRES_PASSWORD: test
       POSTGRES_DB: dvdrental
+      # Enable logical replication
+      POSTGRES_INITDB_ARGS: "--data-checksums"
     ports:
       - "5432:5432"
     volumes:
-      - pg_source_data:/var/lib/postgresql/data
-    command:
-      - postgres
-      - -c
-      - wal_level=logical
-      - -c
-      - max_replication_slots=10
-      - -c
-      - max_wal_senders=10
+      - pg-source-data:/var/lib/postgresql/data
+    command: >
+      postgres
+      -c wal_level=logical
+      -c max_replication_slots=10
+      -c max_slot_wal_keep_size=10GB
+      -c max_wal_size=4GB
+      -c min_wal_size=1GB
+      -c max_wal_senders=10
+      -c checkpoint_timeout=15min
+      -c checkpoint_completion_target=0.9
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d dvdrental"]
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 5
 
   pg-target:
     image: postgres:16
     container_name: pg-target
     environment:
-      POSTGRES_USER: postgres
       POSTGRES_PASSWORD: test
       POSTGRES_DB: dvdrental
     ports:
       - "5433:5432"
     volumes:
-      - pg_target_data:/var/lib/postgresql/data
+      - pg-target-data:/var/lib/postgresql/data
+    command: >
+      postgres
+      -c wal_level=logical
+      -c max_replication_slots=10
+      -c max_slot_wal_keep_size=10GB
+      -c max_wal_size=4GB
+      -c min_wal_size=1GB
+      -c max_wal_senders=10
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d dvdrental"]
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 5
+
+  # Optional: PostgreSQL 15 for version testing
+  pg-source-15:
+    image: postgres:15
+    container_name: pg-source-15
+    environment:
+      POSTGRES_PASSWORD: test
+      POSTGRES_DB: dvdrental
+    ports:
+      - "5434:5432"
+    volumes:
+      - pg-source-15-data:/var/lib/postgresql/data
+    command: >
+      postgres
+      -c wal_level=logical
+      -c max_replication_slots=10
+      -c max_slot_wal_keep_size=10GB
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Optional: PostgreSQL 17 for version testing
+  pg-source-17:
+    image: postgres:17
+    container_name: pg-source-17
+    environment:
+      POSTGRES_PASSWORD: test
+      POSTGRES_DB: dvdrental
+    ports:
+      - "5435:5432"
+    volumes:
+      - pg-source-17-data:/var/lib/postgresql/data
+    command: >
+      postgres
+      -c wal_level=logical
+      -c max_replication_slots=10
+      -c max_slot_wal_keep_size=10GB
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
 volumes:
-  pg_source_data:
-  pg_target_data:
+  pg-source-data:
+  pg-target-data:
+  pg-source-15-data:
+  pg-source-17-data:
