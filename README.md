@@ -104,80 +104,87 @@ The goal is to document the architecture, prove the first scanning primitive in 
 - Docker + Docker Compose
 - Go 1.21+
 - `pg_restore`, `psql`, `curl` (for dataset setup)
+- `make`
 
-### 1. Start source + target PostgreSQL
-
-```bash
-cd docker
-docker compose up -d
-```
-
-This starts two PostgreSQL 16 instances:
-- `pg-source` on port **5432** — logical replication enabled (`wal_level=logical`)
-- `pg-target` on port **5433** — migration destination
-
-### 2. Load the dvdrental dataset
+### 1. Start Infrastructure & Load Dataset
 
 ```bash
-bash test/setup-dvdrental.sh
+# Start PostgreSQL containers
+make db-start
+
+# Download and load dvdrental dataset (creates schema and data)
+make dataset
 ```
 
-Downloads the dvdrental sample database (~3 MB), restores it into `pg-source`,
-creates a publication for WAL streaming, and mirrors the schema to `pg-target`.
+### 2. Run the Full Pipeline
 
-### 3. Run the migration
+The Makefile includes an end-to-end test that builds the Go CLI, runs the migration, crashes it midway to test checkpoint resumption, finishes the migration, and runs the verifier.
 
 ```bash
-cd go
-go run ./cmd/pg-stream migrate \
-  --source "postgres://postgres:test@localhost:5432/dvdrental" \
-  --target "postgres://postgres:test@localhost:5433/dvdrental" \
-  --shards 10 \
-  --workers 4 \
-  --checkpoint-dir ./checkpoints
+make e2e
 ```
 
-### 4. Verify data integrity
+### 3. Individual CLI Commands (via Make)
+
+If you prefer to run things step-by-step:
 
 ```bash
-go run ./cmd/pg-stream verify \
-  --source "postgres://postgres:test@localhost:5432/dvdrental" \
-  --target "postgres://postgres:test@localhost:5433/dvdrental"
+make migrate      # Run CTID-sharded migration
+make verify       # Run Go MD5 and row count verifier
+make sql-count    # Run raw SQL row count on target DB
+make wal-stream   # Connect to logical replication slot and stream changes
 ```
 
-Expected output:
-```
-TABLE                           SRC_ROWS   DST_ROWS  ROWS_OK   SUM_OK
------------------------------------------------------------------------
-actor                               200        200       ✓         ✓
-address                             603        603       ✓         ✓
-category                             16         16       ✓         ✓
-city                                600        600       ✓         ✓
-...
-```
-
-### 5. Stream WAL changes
+### 4. Cleanup
 
 ```bash
-go run ./cmd/pg-stream wal-stream \
-  --source "postgres://postgres:test@localhost:5432/dvdrental" \
-  --publication dvdrental_pub \
-  --slot pg_stream_slot
+make db-reset     # Stop containers and delete all volumes
 ```
 
-### 6. Run unit tests (no database required)
+---
 
-```bash
-cd go
-go test ./internal/... -v
+## Prototype Results
+
+The Phase 1 prototype successfully migrated the dvdrental dataset in parallel, recovered from simulated crashes, and verified exact row counts.
+
+**End-to-End Output:**
+```text
+  ✓ Checkpoint files were saved before crash
+  [INFO]  Resuming migration from checkpoints...
+03:05:15.600603 OK:   shard[0] public.address blocks[0-0] — 86 rows
+03:05:15.600610 OK:   shard[2] public.film_actor blocks[8-11] — 740 rows
+03:05:15.601604 migrate: complete — 44820 rows, 85 shards, 0 failures
+  ✓ Resumption complete — all tables verified (no duplicates, no missing rows)
+
+════════════════════════════════════════
+  PASS: 3   FAIL: 0
+════════════════════════════════════════
 ```
 
-### 7. Run the full end-to-end test
+**Target SQL Verification:**
+```text
+NOTICE:  actor                : 200 rows
+NOTICE:  store                : 2 rows
+NOTICE:  address              : 603 rows
+NOTICE:  category             : 16 rows
+NOTICE:  city                 : 600 rows
+NOTICE:  country              : 109 rows
+NOTICE:  customer             : 599 rows
+NOTICE:  film_actor           : 5462 rows
+NOTICE:  film_category        : 1000 rows
+NOTICE:  inventory            : 4581 rows
+NOTICE:  language             : 6 rows
+NOTICE:  rental               : 16044 rows
+NOTICE:  staff                : 2 rows
+NOTICE:  payment              : 14596 rows
+NOTICE:  film                 : 1000 rows
+```
 
-```bash
-cd go && go build -o pg-stream ./cmd/pg-stream
-cd ..
-bash test/test-migration.sh ./go/pg-stream
+**WAL Streaming:**
+```text
+03:35:32.907287 wal: created replication slot "pg_stream_slot"
+03:35:32.907475 wal-stream: streaming from slot "pg_stream_slot" (publication "dvdrental_pub")
+03:35:32.908294 wal: replication started from LSN 0/0 (proto_version 1)
 ```
 
 ---
