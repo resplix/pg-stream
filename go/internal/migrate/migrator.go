@@ -193,6 +193,11 @@ func migrateOneShard(ctx context.Context, cfg Config, snapshotID string, s shard
 	}
 	defer dstConn.Close(ctx)
 
+	// Disable triggers and foreign key checks for this session to allow parallel load
+	if _, err := dstConn.Exec(ctx, "SET session_replication_role = 'replica'"); err != nil {
+		return Result{Shard: s, Err: fmt.Errorf("set replication role: %w", err)}
+	}
+
 	cols, err := pg.GetColumnNames(ctx, srcConn, s.Schema, s.Table)
 	if err != nil {
 		return Result{Shard: s, Err: err}
