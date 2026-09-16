@@ -60,7 +60,7 @@ PGPASSWORD="$SOURCE_PASS" pg_restore \
   --no-owner \
   --no-acl \
   -v \
-  "$TAR_FILE" 2>&1 | grep -v "^pg_restore:" | tail -20
+  "$TAR_FILE" 2>&1 | grep -v "^pg_restore:" | tail -20 || true
 
 info "dvdrental loaded into pg-source."
 
