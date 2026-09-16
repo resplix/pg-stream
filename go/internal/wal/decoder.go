@@ -27,6 +27,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/jackc/pglogrepl"
@@ -100,7 +101,10 @@ func NewDecoder(cfg Config) *Decoder {
 func (d *Decoder) Connect(ctx context.Context) error {
 	repDSN := d.cfg.SourceDSN
 	// pgconn accepts "replication=database" as a query parameter.
-	if repDSN[len(repDSN)-1] == '?' {
+	if strings.Contains(repDSN, "?") {
+		if repDSN[len(repDSN)-1] != '?' && repDSN[len(repDSN)-1] != '&' {
+			repDSN += "&"
+		}
 		repDSN += "replication=database"
 	} else {
 		repDSN += "?replication=database"
