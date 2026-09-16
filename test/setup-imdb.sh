@@ -15,14 +15,30 @@ DATA_DIR="${DIR}/datasets/imdb"
 mkdir -p "$DATA_DIR"
 cd "$DATA_DIR"
 
+# Helper function to download with retries and resume
+download_file() {
+    local url=$1
+    local file=$2
+    local retries=5
+    local count=0
+    while [ $count -lt $retries ]; do
+        if curl -C - -O "$url"; then
+            return 0
+        fi
+        count=$((count + 1))
+        echo "[WARN]  Download failed, retrying ($count/$retries) in 5s..."
+        sleep 5
+    done
+    return 1
+}
+
 echo "[INFO]  Downloading IMDB datasets (this might take a minute)..."
 
-# Only download if not exists
 if [ ! -f "title.basics.tsv.gz" ]; then
-    curl -O https://datasets.imdbws.com/title.basics.tsv.gz
+    download_file "https://datasets.imdbws.com/title.basics.tsv.gz" "title.basics.tsv.gz"
 fi
 if [ ! -f "name.basics.tsv.gz" ]; then
-    curl -O https://datasets.imdbws.com/name.basics.tsv.gz
+    download_file "https://datasets.imdbws.com/name.basics.tsv.gz" "name.basics.tsv.gz"
 fi
 
 echo "[INFO]  Unzipping datasets..."
