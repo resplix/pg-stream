@@ -13,8 +13,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATASETS_DIR="$SCRIPT_DIR/datasets"
-ZIP_URL="https://www.postgresqltutorial.com/wp-content/uploads/2019/05/dvdrental.zip"
-ZIP_FILE="$DATASETS_DIR/dvdrental.zip"
+TAR_URL="https://raw.githubusercontent.com/robconery/dvdrental/master/dvdrental.tar"
 TAR_FILE="$DATASETS_DIR/dvdrental.tar"
 
 SOURCE_HOST="${PGHOST:-localhost}"
@@ -33,11 +32,9 @@ if [[ -f "$TAR_FILE" ]]; then
   info "dvdrental.tar already exists, skipping download."
 else
   info "Downloading dvdrental dataset..."
-  curl -fsSL "$ZIP_URL" -o "$ZIP_FILE" || error "Download failed. Check your internet connection."
-  unzip -o "$ZIP_FILE" -d "$DATASETS_DIR"
-  rm -f "$ZIP_FILE"
-  [[ -f "$TAR_FILE" ]] || error "Expected $TAR_FILE after extraction."
-  info "Dataset downloaded and extracted."
+  curl -fsSL "$TAR_URL" -o "$TAR_FILE" || error "Download failed. Check your internet connection."
+  [[ -f "$TAR_FILE" ]] || error "Expected $TAR_FILE after download."
+  info "Dataset downloaded."
 fi
 
 # ─── Wait for pg-source to be ready ─────────────────────────────────────────
