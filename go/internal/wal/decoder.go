@@ -149,9 +149,9 @@ func (d *Decoder) Start(ctx context.Context, startLSN pglogrepl.LSN, out chan<- 
 	pubList := ""
 	for i, p := range d.cfg.PublicationNames {
 		if i > 0 {
-			pubList += ", "
+			pubList += ","
 		}
-		pubList += "'" + p + "'"
+		pubList += `"` + p + `"`
 	}
 
 	pluginArgs := []string{
