@@ -1,58 +1,66 @@
-# pg-stream Makefile
+# Makefile
 
-.PHONY: help db-start db-stop db-reset dataset build test e2e migrate verify wal-stream sql-count
+.PHONY: help test-all test-t0 test-t1 test-t2 test-t3 test-t4 clean dataset db-start db-stop db-reset build verify wal-stream sql-count
 
 help:
-	@echo "pg-stream management commands:"
-	@echo ""
-	@echo "Infrastructure:"
-	@echo "  make db-start   - Start PostgreSQL containers"
-	@echo "  make db-stop    - Stop PostgreSQL containers and keep data"
-	@echo "  make db-reset   - Stop containers and DELETE all volumes"
-	@echo "  make dataset    - Download and load the dvdrental dataset into pg-source"
-	@echo ""
-	@echo "Development:"
-	@echo "  make build      - Build the pg-stream Go CLI"
-	@echo "  make test       - Run unit tests"
-	@echo "  make e2e        - Run the full end-to-end migration and crash recovery test"
-	@echo ""
-	@echo "CLI Shortcuts:"
-	@echo "  make migrate    - Run the migration using the local docker setup"
-	@echo "  make verify     - Run the Go verifier (Row counts and MD5 hashes)"
-	@echo "  make sql-count  - Run a pure SQL row count on the target database"
-	@echo "  make wal-stream - Start streaming WAL changes from the source database"
+	@echo "Available commands:"
+	@echo "  make test-all     - Run all test phases"
+	@echo "  make test-t0      - T0: dvdrental (current baseline)"
+	@echo "  make test-t1      - T1: pgbench scale 10"
+	@echo "  make test-t2      - T2: pgbench + live workload"
+	@echo "  make test-t3      - T3: IMDB"
+	@echo "  make test-t4      - T4: TPC-H scale 1"
+	@echo "  make db-start     - Start all PostgreSQL containers"
+	@echo "  make db-stop      - Stop all containers"
+	@echo "  make db-reset     - Stop and delete all volumes"
+	@echo "  make dataset      - Download and load the dvdrental dataset"
+	@echo "  make build        - Build pg-stream binary"
+	@echo "  make verify       - Run verification directly"
+	@echo "  make clean        - Clean checkpoints and temp files"
 
+# Database management
 db-start:
 	docker compose -f docker/docker-compose.yml up -d
+	@echo "Waiting for PostgreSQL to be ready..."
+	@sleep 10
+	@docker compose -f docker/docker-compose.yml ps
 
 db-stop:
 	docker compose -f docker/docker-compose.yml down
 
 db-reset:
 	docker compose -f docker/docker-compose.yml down -v
+	@echo "All volumes deleted"
 
 dataset:
 	bash test/setup-dvdrental.sh
 
+# Build
 build:
 	cd go && go build -o pg-stream ./cmd/pg-stream
 
-test:
-	cd go && go test ./internal/... -v
+# Test phases
+test-all: build
+	cd go && go run ./cmd/test-all
 
-e2e: build
-	bash test/test-migration.sh ./go/pg-stream
+test-t0: build
+	cd go && go run ./cmd/test-all -phase t0
 
-migrate: build
-	./go/pg-stream migrate \
-		--source "postgres://postgres:test@localhost:5432/dvdrental" \
-		--target "postgres://postgres:test@localhost:5433/dvdrental" \
-		--shards 10 \
-		--workers 4 \
-		--checkpoint-dir ./checkpoints
+test-t1: build
+	cd go && go run ./cmd/test-all -phase t1
 
-verify: build
-	./go/pg-stream verify \
+test-t2: build
+	cd go && go run ./cmd/test-all -phase t2
+
+test-t3: build
+	cd go && go run ./cmd/test-all -phase t3
+
+test-t4: build
+	cd go && go run ./cmd/test-all -phase t4
+
+# Verification / Utils
+verify:
+	cd go && ./pg-stream verify \
 		--source "postgres://postgres:test@localhost:5432/dvdrental" \
 		--target "postgres://postgres:test@localhost:5433/dvdrental"
 
@@ -70,7 +78,13 @@ sql-count:
 	END \$$$$;" 2>&1 | grep NOTICE
 
 wal-stream: build
-	./go/pg-stream wal-stream \
+	cd go && ./pg-stream wal-stream \
 		--source "postgres://postgres:test@localhost:5432/dvdrental" \
 		--publication dvdrental_pub \
 		--slot pg_stream_slot
+
+# Cleanup
+clean:
+	rm -rf go/checkpoints/
+	rm -f go/pg-stream
+	@echo "Cleaned"
