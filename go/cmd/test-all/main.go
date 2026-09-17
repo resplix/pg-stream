@@ -407,18 +407,15 @@ func setupTPCH(config *TestConfig, scale int) error {
 		return nil
 	}
 
-    script := fmt.Sprintf(`
-set -e
-cd /tmp
-if [ ! -d "tpch" ]; then
-    git clone https://github.com/pg-open-datasets/tpch.git
-fi
-cd tpch
-./generate.sh --scale %d --host %s --port %d --database %s --user %s
-`, scale, config.SourceHost, config.SourcePort, config.SourceDB, config.SourceUser)
-
-	cmd := exec.Command("bash", "-c", script)
-    cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", config.SourcePassword))
+	cmd := exec.Command("bash", "../test/setup-tpch.sh")
+	cmd.Env = append(os.Environ(),
+		fmt.Sprintf("PGPASSWORD=%s", config.SourcePassword),
+		fmt.Sprintf("SOURCE_USER=%s", config.SourceUser),
+		fmt.Sprintf("SOURCE_HOST=%s", config.SourceHost),
+		fmt.Sprintf("SOURCE_PORT=%d", config.SourcePort),
+		fmt.Sprintf("SOURCE_DB=%s", config.SourceDB),
+		fmt.Sprintf("SCALE=%d", scale),
+	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
