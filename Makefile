@@ -1,22 +1,28 @@
 # Makefile
 
-.PHONY: help test-all test-t0 test-t1 test-t2 test-t3 test-t4 clean dataset db-start db-stop db-reset build verify wal-stream sql-count
+.PHONY: help test-all test-t0 test-t1 test-t2 test-t3 test-t4 clean dataset db-start db-stop db-reset build verify wal-stream sql-count sql-verify-all sql-verify-dvdrental sql-verify-pgbench sql-verify-imdb sql-verify-tpch
 
 help:
 	@echo "Available commands:"
-	@echo "  make test-all     - Run all test phases"
-	@echo "  make test-t0      - T0: dvdrental (current baseline)"
-	@echo "  make test-t1      - T1: pgbench scale 10"
-	@echo "  make test-t2      - T2: pgbench + live workload"
-	@echo "  make test-t3      - T3: IMDB"
-	@echo "  make test-t4      - T4: TPC-H scale 1"
-	@echo "  make db-start     - Start all PostgreSQL containers"
-	@echo "  make db-stop      - Stop all containers"
-	@echo "  make db-reset     - Stop and delete all volumes"
-	@echo "  make dataset      - Download and load the dvdrental dataset"
-	@echo "  make build        - Build pg-stream binary"
-	@echo "  make verify       - Run verification directly"
-	@echo "  make clean        - Clean checkpoints and temp files"
+	@echo "  make test-all          - Run all test phases (T0-T4)"
+	@echo "  make test-t0           - T0: dvdrental (current baseline)"
+	@echo "  make test-t1           - T1: pgbench scale 10"
+	@echo "  make test-t2           - T2: pgbench + live workload (CDC)"
+	@echo "  make test-t3           - T3: IMDB"
+	@echo "  make test-t4           - T4: TPC-H scale 1"
+	@echo "  make db-start          - Start all PostgreSQL containers"
+	@echo "  make db-stop           - Stop all containers"
+	@echo "  make db-reset          - Stop and delete all volumes"
+	@echo "  make dataset           - Download and load the dvdrental dataset"
+	@echo "  make build             - Build pg-stream binary"
+	@echo "  make verify            - Run Go verifier (row counts + MD5)"
+	@echo "  make sql-verify-all    - Side-by-side SQL row count: ALL tables"
+	@echo "  make sql-verify-dvdrental  - SQL verify dvdrental tables only"
+	@echo "  make sql-verify-pgbench    - SQL verify pgbench tables only"
+	@echo "  make sql-verify-imdb       - SQL verify IMDB tables only"
+	@echo "  make sql-verify-tpch       - SQL verify TPC-H tables only"
+	@echo "  make sql-count         - Print row counts from target DB"
+	@echo "  make clean             - Clean checkpoints and temp files"
 
 # Database management
 db-start:
@@ -63,6 +69,60 @@ verify:
 	cd go && ./pg-stream verify \
 		--source "postgres://postgres:test@localhost:5432/dvdrental" \
 		--target "postgres://postgres:test@localhost:5433/dvdrental"
+
+# Visual SQL verification: side-by-side source vs target row counts for ALL tables
+sql-verify-all:
+	@echo ""
+	@echo "════════════════════════════════════════════════════════════════════"
+	@echo "  SQL VERIFICATION: Source (5432) vs Target (5433)"
+	@echo "════════════════════════════════════════════════════════════════════"
+	@echo ""
+	@PGPASSWORD=test psql -h localhost -p 5432 -U postgres -d dvdrental -tAq \
+	    -c "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables WHERE schemaname='public';" | \
+	    tr ',' '\n' | while read tbl; do \
+	        SRC=$$(PGPASSWORD=test psql -h localhost -p 5432 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;" 2>/dev/null || echo "ERR"); \
+	        DST=$$(PGPASSWORD=test psql -h localhost -p 5433 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;" 2>/dev/null || echo "N/A"); \
+	        if [ "$$SRC" = "$$DST" ]; then STATUS="✓"; else STATUS="✗ MISMATCH"; fi; \
+	        printf "  %-25s  SRC=%-12s  DST=%-12s  %s\n" "$$tbl" "$$SRC" "$$DST" "$$STATUS"; \
+	    done
+	@echo ""
+
+# Dataset-specific visual SQL checks
+sql-verify-dvdrental:
+	@echo "── dvdrental tables ──────────────────────────────────────────────"
+	@for tbl in actor address category city country customer film film_actor film_category inventory language payment rental staff store; do \
+	    SRC=$$(PGPASSWORD=test psql -h localhost -p 5432 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;"); \
+	    DST=$$(PGPASSWORD=test psql -h localhost -p 5433 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;" 2>/dev/null || echo "N/A"); \
+	    if [ "$$SRC" = "$$DST" ]; then STATUS="✓"; else STATUS="✗"; fi; \
+	    printf "  %-20s  src=%-8s  dst=%-8s  %s\n" "$$tbl" "$$SRC" "$$DST" "$$STATUS"; \
+	done
+
+sql-verify-pgbench:
+	@echo "── pgbench tables ────────────────────────────────────────────────"
+	@for tbl in pgbench_accounts pgbench_branches pgbench_tellers pgbench_history; do \
+	    SRC=$$(PGPASSWORD=test psql -h localhost -p 5432 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;" 2>/dev/null || echo "N/A"); \
+	    DST=$$(PGPASSWORD=test psql -h localhost -p 5433 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;" 2>/dev/null || echo "N/A"); \
+	    if [ "$$SRC" = "$$DST" ]; then STATUS="✓"; else STATUS="✗"; fi; \
+	    printf "  %-25s  src=%-12s  dst=%-12s  %s\n" "$$tbl" "$$SRC" "$$DST" "$$STATUS"; \
+	done
+
+sql-verify-imdb:
+	@echo "── IMDB tables ───────────────────────────────────────────────────"
+	@for tbl in title_basics name_basics; do \
+	    SRC=$$(PGPASSWORD=test psql -h localhost -p 5432 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;" 2>/dev/null || echo "N/A"); \
+	    DST=$$(PGPASSWORD=test psql -h localhost -p 5433 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;" 2>/dev/null || echo "N/A"); \
+	    if [ "$$SRC" = "$$DST" ]; then STATUS="✓"; else STATUS="✗"; fi; \
+	    printf "  %-20s  src=%-12s  dst=%-12s  %s\n" "$$tbl" "$$SRC" "$$DST" "$$STATUS"; \
+	done
+
+sql-verify-tpch:
+	@echo "── TPC-H tables ──────────────────────────────────────────────────"
+	@for tbl in region nation supplier part partsupp customer orders lineitem; do \
+	    SRC=$$(PGPASSWORD=test psql -h localhost -p 5432 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;" 2>/dev/null || echo "N/A"); \
+	    DST=$$(PGPASSWORD=test psql -h localhost -p 5433 -U postgres -d dvdrental -tAq -c "SELECT COUNT(*) FROM $$tbl;" 2>/dev/null || echo "N/A"); \
+	    if [ "$$SRC" = "$$DST" ]; then STATUS="✓"; else STATUS="✗"; fi; \
+	    printf "  %-12s  src=%-12s  dst=%-12s  %s\n" "$$tbl" "$$SRC" "$$DST" "$$STATUS"; \
+	done
 
 sql-count:
 	@PGPASSWORD=test psql -h localhost -p 5433 -U postgres -d dvdrental -c "\
