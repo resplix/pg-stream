@@ -44,7 +44,7 @@ docker exec pg-source bash -c "
 
 echo "[INFO]  Creating TPC-H schema..."
 
-docker exec -e PGPASSWORD="$SOURCE_PASS" pg-source \
+docker exec -i -e PGPASSWORD="$SOURCE_PASS" pg-source \
     psql -h localhost -p 5432 -U "$SOURCE_USER" -d "$SOURCE_DB" <<'SQL'
 DROP TABLE IF EXISTS lineitem CASCADE;
 DROP TABLE IF EXISTS orders CASCADE;
@@ -156,7 +156,7 @@ fi
 if [ -z "$DBGEN_PATH" ]; then
     echo "[ERROR] dbgen binary not found. Falling back to synthetic data generation."
     # Fallback: generate a small synthetic TPC-H dataset using SQL
-    docker exec -e PGPASSWORD="$SOURCE_PASS" pg-source \
+    docker exec -i -e PGPASSWORD="$SOURCE_PASS" pg-source \
         psql -h localhost -p 5432 -U "$SOURCE_USER" -d "$SOURCE_DB" <<'SQL'
 -- Synthetic TPC-H data (scale 0.001 - for schema testing)
 INSERT INTO region VALUES (0,'AFRICA','lar deposits. blithely final packages cajole. regular waters are final requests. regular accounts are according to ');
