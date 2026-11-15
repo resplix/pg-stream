@@ -212,7 +212,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
+ "serde",
+ "wasm-bindgen",
  "windows-link",
 ]
 
@@ -1156,6 +1159,7 @@ name = "pg-stream-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "futures",
  "pg-stream-core",
  "tokio",
  "tracing",
@@ -1168,6 +1172,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "pg-stream-core",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1179,13 +1184,16 @@ version = "0.1.0"
 dependencies = [
  "byteorder",
  "bytes",
+ "chrono",
  "futures",
  "hex",
+ "md-5 0.10.6",
  "postgres-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "thiserror",
  "tokio",
  "tokio-postgres",
  "tracing",
