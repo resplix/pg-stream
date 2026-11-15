@@ -3,6 +3,10 @@ name = "pg-stream-worker"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "worker"
+path = "src/main.rs"
+
 [dependencies]
 pg-stream-core = { path = "../core" }
 tokio = { workspace = true }
