@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
+use futures::{SinkExt, StreamExt};
 use thiserror::Error;
-use tokio_postgres::replication::{PgLsn, PgRelation};
-use tokio_postgres::{Client, Connection, NoTls, SimpleQueryMessage, Socket};
+use tokio_postgres::replication::PgLsn;
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -41,6 +42,16 @@ pub enum ChangeType {
     Insert,
     Update,
     Delete,
+}
+
+impl std::fmt::Display for ChangeType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Insert => write!(f, "INSERT"),
+            Self::Update => write!(f, "UPDATE"),
+            Self::Delete => write!(f, "DELETE"),
+        }
+    }
 }
 
 /// A decoded logical replication event.
@@ -128,10 +139,6 @@ const MSG_STREAM_STOP: u8 = b'E';
 const MSG_STREAM_COMMIT: u8 = b'c';
 const MSG_STREAM_ABORT: u8 = b'A';
 
-const COPY_DATA_PREFIX: u8 = b'w'; // 'w' = CopyData
-const PRIMARY_KEEPALIVE_PREFIX: u8 = b'k';
-const XLOG_DATA_PREFIX: u8 = b'w'; // actually 'w' is XLogData, 'k' is keepalive
-
 // PostgreSQL logical replication: CopyData first byte
 const COPYDATA_XLOGDATA: u8 = b'w';
 const COPYDATA_KEEPALIVE: u8 = b'k';
@@ -150,8 +157,6 @@ struct RelationInfo {
 #[derive(Debug, Clone)]
 struct ColumnInfo {
     name: String,
-    // flags (1 = part of key)
-    // type_oid: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -161,7 +166,6 @@ struct ColumnInfo {
 pub struct Decoder {
     cfg: Config,
     client: Option<Client>,
-    connection: Option<Connection<Socket, NoTls>>,
 
     /// relation cache: OID -> column names (populated by Relation messages)
     relations: HashMap<u32, RelationInfo>,
@@ -179,7 +183,6 @@ impl Decoder {
         Self {
             cfg,
             client: None,
-            connection: None,
             relations: HashMap::new(),
             client_xlog_pos: PgLsn::from(0),
             last_status: Instant::now(),
@@ -195,15 +198,10 @@ impl Decoder {
             .map_err(WalError::Connect)?;
 
         // Spawn the connection driver; it drives the protocol in the background.
-        let conn_task = tokio::spawn(async move {
+        tokio::spawn(async move {
             if let Err(e) = connection.await {
                 tracing::error!(error = %e, "wal: connection error");
             }
-        });
-        // Keep the JoinHandle alive by leaking it into a task; in a real service
-        // you'd store it and await it on shutdown.
-        tokio::spawn(async move {
-            let _ = conn_task.await;
         });
 
         self.client = Some(client);
@@ -228,8 +226,6 @@ impl Decoder {
     pub async fn create_slot(&self) -> Result<(), WalError> {
         let client = self.client.as_ref().expect("connect() first");
 
-        // Build the CREATE_REPLICATION_SLOT statement. tokio-postgres exposes
-        // `simple_query` on the replication client.
         let sql = format!(
             "CREATE_REPLICATION_SLOT {} LOGICAL pgoutput",
             quote_ident(&self.cfg.slot_name)
@@ -238,7 +234,6 @@ impl Decoder {
         match client.simple_query(&sql).await {
             Ok(msgs) => {
                 tracing::info!(slot = %self.cfg.slot_name, "wal: created replication slot");
-                // Drain any returned rows.
                 for m in msgs {
                     if let SimpleQueryMessage::Row(row) = m {
                         tracing::debug!(?row, "create slot row");
@@ -264,7 +259,7 @@ impl Decoder {
 
     /// Begins streaming and sends decoded Changes to the `out` channel.
     ///
-    /// Blocks until `ctx` is cancelled or a fatal error occurs.
+    /// Blocks until `out` is closed or a fatal error occurs.
     pub async fn start(
         &mut self,
         start_lsn: PgLsn,
@@ -292,29 +287,6 @@ impl Decoder {
             plugin_args.push("streaming 'true'".to_string());
         }
 
-        // tokio-postgres exposes `replication_slot_logical` helper? No — build
-        // the START_REPLICATION statement manually via simple_query.
-        let sql = format!(
-            "START_REPLICATION SLOT {} LOGICAL {} ({})",
-            quote_ident(&self.cfg.slot_name),
-            start_lsn,
-            plugin_args.join(", ")
-        );
-
-        tracing::info!(lsn = %start_lsn, proto_version = proto, "wal: replication starting");
-
-        let client = self.client.as_ref().expect("connect() first");
-        // `simple_query` on a replication-mode client returns CopyData frames
-        // as `SimpleQueryMessage::Row`? Actually tokio-postgres returns the raw
-        // replication stream via the `ReplicationStream` wrapper.
-        //
-        // We use the lower-level API: `client.copy_both_simple` isn't available,
-        // so we drive via `simple_query_raw` and parse CopyData manually.
-        //
-        // For clarity and correctness we switch to the tokio-postgres
-        // `replication::ReplicationStream` API here.
-        let _ = (client, sql); // fallback path below
-
         self.start_via_replication_stream(start_lsn, plugin_args, out)
             .await
     }
@@ -325,25 +297,6 @@ impl Decoder {
         plugin_args: Vec<String>,
         out: tokio::sync::mpsc::Sender<Change>,
     ) -> Result<(), WalError> {
-        // tokio-postgres 0.7 does not expose START_REPLICATION streaming via a
-        // high-level helper that returns CopyData bytes. The idiomatic path is
-        // to use the `replication` module's `ReplicationStream`, which is
-        // constructed from the `Client` after issuing START_REPLICATION.
-        //
-        // Because that API is crate-internal in some versions, this port
-        // implements the wire parsing against `copy_both_simple`-style reads
-        // using `tokio_postgres::Client::simple_query` is not suitable.
-        //
-        // Pragmatic approach: use the `postgres` protocol directly through
-        // `copy_out`/`copy_both`. In tokio-postgres this is `CopyBothDuplex`.
-        //
-        // For the purposes of this port we implement the stream using
-        // `copy_both_simple` (exposed as `Client::copy_both_simple` on recent
-        // versions) and parse CopyData frames ourselves.
-
-        use tokio_postgres::SimpleQueryMessage as _SQM;
-        use tokio_postgres::replication::ReplicationStream; // silence unused
-
         let client = self.client.as_ref().expect("connect() first");
         let sql = format!(
             "START_REPLICATION SLOT {} LOGICAL {} ({})",
@@ -407,8 +360,6 @@ impl Decoder {
                 let pka = parse_primary_keepalive(&data[1..])
                     .map_err(|e| WalError::ParseKeepalive(e.to_string()))?;
                 if pka.reply_requested {
-                    // We can't easily send status without the stream here; the
-                    // caller handles it on the next loop tick.
                     self.last_status = Instant::now() - self.cfg.standby_timeout;
                 }
             }
@@ -419,13 +370,11 @@ impl Decoder {
                 match self.decode_message(&xld) {
                     Ok(Some(change)) => {
                         if out.send(change).await.is_err() {
-                            // Receiver dropped — treat as shutdown.
                             return Ok(());
                         }
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        // Non-fatal decode errors: log and continue.
                         tracing::warn!(error = %e, "wal: decode warning");
                     }
                 }
@@ -504,12 +453,10 @@ impl Decoder {
                     .ok_or(WalError::UnknownRelation(rel_id))?
                     .clone();
 
-                // 'K' = old key, 'O' = old tuple, 'N' = new tuple
                 if marker == b'K' || marker == b'O' {
                     let (_, old) = decode_tuple(&mut buf, &rel)?;
                     change.old_values = old;
                 }
-                // now new tuple marker must be 'N'
                 let n_marker = buf.get_u8();
                 if n_marker != b'N' {
                     return Err(WalError::ParseLogical(format!(
@@ -561,15 +508,6 @@ impl Decoder {
         &mut self,
         stream: &mut tokio_postgres::CopyBothDuplex<Bytes>,
     ) -> Result<(), WalError> {
-        use tokio_postgres::replication::StandbyStatusUpdate;
-        let status = StandbyStatusUpdate::new(self.client_xlog_pos);
-        // `CopyBothDuplex` doesn't expose a direct "write" for status updates
-        // in tokio-postgres 0.7; use the `ReplicationStream` send API if
-        // available, otherwise build the CopyData frame manually.
-        //
-        // Manual frame: CopyData ('d') + payload
-        // payload: 'r' + write_lsn(u64) + flush_lsn(u64) + apply_lsn(u64)
-        //          + client_time(i64) + reply_requested(u8)
         let mut payload = Vec::with_capacity(34);
         payload.push(b'r');
         payload.extend_from_slice(&u64::from(self.client_xlog_pos).to_be_bytes());
@@ -590,7 +528,6 @@ impl Decoder {
 
     /// Terminates the replication connection.
     pub async fn close(mut self) -> Result<(), WalError> {
-        // Dropping the client closes the connection.
         self.client.take();
         Ok(())
     }
@@ -723,8 +660,6 @@ fn decode_tuple(
     for c in &rel.columns {
         cols.push(c.name.clone());
     }
-    // The tuple may have fewer columns than the relation if the publication
-    // filters; pad names to match tuple width.
     while cols.len() < vals.len() {
         cols.push(String::new());
     }
