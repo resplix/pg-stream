@@ -45,6 +45,11 @@ dataset:
 build:
 	cd go && go build -o pg-stream ./cmd/pg-stream
 
+build-rust:
+	cd rust && cargo build --release
+	cp rust/target/release/pg-stream rust/pg-stream 2>/dev/null || copy rust\target\release\pg-stream.exe rust\pg-stream.exe 2>nul || true
+
+
 # Test phases
 test-all: build
 	cd go && go run ./cmd/test-all
@@ -69,6 +74,24 @@ verify:
 	cd go && ./pg-stream verify \
 		--source "postgres://postgres:test@localhost:5432/dvdrental" \
 		--target "postgres://postgres:test@localhost:5433/dvdrental"
+
+verify-rust:
+	cargo run --manifest-path rust/Cargo.toml --bin pg-stream -- verify \
+		--source "postgres://postgres:test@localhost:5432/dvdrental" \
+		--target "postgres://postgres:test@localhost:5433/dvdrental"
+
+migrate-rust:
+	cargo run --manifest-path rust/Cargo.toml --bin pg-stream -- migrate \
+		--source "postgres://postgres:test@localhost:5432/dvdrental" \
+		--target "postgres://postgres:test@localhost:5433/dvdrental" \
+		--shards 10
+
+wal-stream-rust:
+	cargo run --manifest-path rust/Cargo.toml --bin pg-stream -- wal-stream \
+		--source "postgres://postgres:test@localhost:5432/dvdrental" \
+		--publication dvdrental_pub \
+		--slot pg_stream_slot
+
 
 # Visual SQL verification: side-by-side source vs target row counts for ALL tables
 sql-verify-all:
