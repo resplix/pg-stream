@@ -16,3 +16,6 @@ sha2 = { workspace = true }
 futures = { workspace = true }
 postgres-types = { workspace = true }
 byteorder = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+md-5 = { workspace = true }
