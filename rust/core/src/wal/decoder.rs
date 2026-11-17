@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, Stream, StreamExt};
 use thiserror::Error;
 use tokio_postgres::replication::PgLsn;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
@@ -316,11 +316,16 @@ impl Decoder {
         self.receive_loop(stream, out).await
     }
 
-    async fn receive_loop(
+    async fn receive_loop<S>(
         &mut self,
-        mut stream: tokio_postgres::CopyBothDuplex<Bytes>,
+        mut stream: S,
         out: tokio::sync::mpsc::Sender<Change>,
-    ) -> Result<(), WalError> {
+    ) -> Result<(), WalError>
+    where
+        S: Stream<Item = Result<Bytes, std::io::Error>>
+            + Sink<Bytes, Error = std::io::Error>
+            + Unpin,
+    {
         loop {
             if self.last_status.elapsed() > self.cfg.standby_timeout {
                 self.send_standby_status(&mut stream).await?;
@@ -504,10 +509,13 @@ impl Decoder {
         }
     }
 
-    async fn send_standby_status(
+    async fn send_standby_status<S>(
         &mut self,
-        stream: &mut tokio_postgres::CopyBothDuplex<Bytes>,
-    ) -> Result<(), WalError> {
+        stream: &mut S,
+    ) -> Result<(), WalError>
+    where
+        S: Sink<Bytes, Error = std::io::Error> + Unpin,
+    {
         let mut payload = Vec::with_capacity(34);
         payload.push(b'r');
         payload.extend_from_slice(&u64::from(self.client_xlog_pos).to_be_bytes());
