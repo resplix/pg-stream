@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
-
+use std::pin::pin;
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use md5::{Digest as Md5Digest, Md5};
@@ -399,6 +399,9 @@ async fn copy_batch(
 
     let mut src_stream = src_conn.copy_out(&src_query).await?;
     let mut dst_sink = dst_conn.copy_in(&dst_query).await?;
+    // Wrap both the stream and sink with `pin!`
+    let mut src_stream = pin!(src_stream);
+    let mut dst_sink = pin!(dst_sink);
     let mut buffer = BytesMut::new();
 
     while let Some(chunk_res) = src_stream.next().await {
