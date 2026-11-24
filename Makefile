@@ -4,25 +4,25 @@
 
 help:
 	@echo "Available commands:"
-	@echo "  make test-all          - Run all test phases (T0-T4)"
-	@echo "  make test-t0           - T0: dvdrental (current baseline)"
-	@echo "  make test-t1           - T1: pgbench scale 10"
-	@echo "  make test-t2           - T2: pgbench + live workload (CDC)"
-	@echo "  make test-t3           - T3: IMDB"
-	@echo "  make test-t4           - T4: TPC-H scale 1"
+# 	@echo "  make test-all          - Run all test phases (T0-T4)"
+# 	@echo "  make test-t0           - T0: dvdrental (current baseline)"
+# 	@echo "  make test-t1           - T1: pgbench scale 10"
+# 	@echo "  make test-t2           - T2: pgbench + live workload (CDC)"
+# 	@echo "  make test-t3           - T3: IMDB"
+# 	@echo "  make test-t4           - T4: TPC-H scale 1"
 	@echo "  make db-start          - Start all PostgreSQL containers"
 	@echo "  make db-stop           - Stop all containers"
 	@echo "  make db-reset          - Stop and delete all volumes"
 	@echo "  make dataset           - Download and load the dvdrental dataset"
-	@echo "  make build             - Build pg-stream binary"
-	@echo "  make verify            - Run Go verifier (row counts + MD5)"
+	@echo "  make build-rust             - Build pg-stream binary"
+	@echo "  make verify-rust            - Run Rust verifier (row counts + MD5)"
 	@echo "  make sql-verify-all    - Side-by-side SQL row count: ALL tables"
 	@echo "  make sql-verify-dvdrental  - SQL verify dvdrental tables only"
 	@echo "  make sql-verify-pgbench    - SQL verify pgbench tables only"
 	@echo "  make sql-verify-imdb       - SQL verify IMDB tables only"
 	@echo "  make sql-verify-tpch       - SQL verify TPC-H tables only"
 	@echo "  make sql-count         - Print row counts from target DB"
-	@echo "  make clean             - Clean checkpoints and temp files"
+# 	@echo "  make clean             - Clean checkpoints and temp files"
 
 # Database management
 db-start:
@@ -41,39 +41,10 @@ db-reset:
 dataset:
 	bash test/setup-dvdrental.sh
 
-# Build
-build:
-	cd go && go build -o pg-stream ./cmd/pg-stream
-
 build-rust:
 	cd rust && cargo build --release
 	cp rust/target/release/pg-stream rust/pg-stream 2>/dev/null || copy rust\target\release\pg-stream.exe rust\pg-stream.exe 2>nul || true
 
-
-# Test phases
-test-all: build
-	cd go && go run ./cmd/test-all
-
-test-t0: build
-	cd go && go run ./cmd/test-all -phase t0
-
-test-t1: build
-	cd go && go run ./cmd/test-all -phase t1
-
-test-t2: build
-	cd go && go run ./cmd/test-all -phase t2
-
-test-t3: build
-	cd go && go run ./cmd/test-all -phase t3
-
-test-t4: build
-	cd go && go run ./cmd/test-all -phase t4
-
-# Verification / Utils
-verify:
-	cd go && ./pg-stream verify \
-		--source "postgres://postgres:test@localhost:5432/dvdrental" \
-		--target "postgres://postgres:test@localhost:5433/dvdrental"
 
 verify-rust:
 	cargo run --manifest-path rust/Cargo.toml --bin pg-stream -- verify \
@@ -159,15 +130,3 @@ sql-count:
 	        RAISE NOTICE '% : % rows', rpad(tbl, 20), cnt; \
 	    END LOOP; \
 	END \$$$$;" 2>&1 | grep NOTICE
-
-wal-stream: build
-	cd go && ./pg-stream wal-stream \
-		--source "postgres://postgres:test@localhost:5432/dvdrental" \
-		--publication dvdrental_pub \
-		--slot pg_stream_slot
-
-# Cleanup
-clean:
-	rm -rf go/checkpoints/
-	rm -f go/pg-stream
-	@echo "Cleaned"
