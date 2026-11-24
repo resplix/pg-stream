@@ -41,35 +41,6 @@ db-reset:
 dataset:
 	bash test/setup-dvdrental.sh
 
-# Build
-build:
-	cd go && go build -o pg-stream ./cmd/pg-stream
-
-
-# Test phases
-test-all: build
-	cd go && go run ./cmd/test-all
-
-test-t0: build
-	cd go && go run ./cmd/test-all -phase t0
-
-test-t1: build
-	cd go && go run ./cmd/test-all -phase t1
-
-test-t2: build
-	cd go && go run ./cmd/test-all -phase t2
-
-test-t3: build
-	cd go && go run ./cmd/test-all -phase t3
-
-test-t4: build
-	cd go && go run ./cmd/test-all -phase t4
-
-# Verification / Utils
-verify:
-	cd go && ./pg-stream verify \
-		--source "postgres://postgres:test@localhost:5432/dvdrental" \
-		--target "postgres://postgres:test@localhost:5433/dvdrental"
 build-rust:
 	cd rust && cargo build --release
 	cp rust/target/release/pg-stream rust/pg-stream 2>/dev/null || copy rust\target\release\pg-stream.exe rust\pg-stream.exe 2>nul || true
