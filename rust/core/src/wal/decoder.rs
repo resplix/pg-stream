@@ -29,8 +29,29 @@ use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use thiserror::Error;
-use tokio_postgres::replication::PgLsn;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+
+/// PostgreSQL log sequence number, represented as its wire-format u64 value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PgLsn(u64);
+
+impl From<u64> for PgLsn {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl From<PgLsn> for u64 {
+    fn from(value: PgLsn) -> Self {
+        value.0
+    }
+}
+
+impl std::fmt::Display for PgLsn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:X}/{:X}", self.0 >> 32, self.0 as u32)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public types
