@@ -4,7 +4,7 @@ use std::pin::pin;
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use md5::{Digest as Md5Digest, Md5};
-use sha2::{Digest as Sha2Digest, Sha256};
+use sha2::{Sha256};
 use tokio::sync::Mutex;
 use tokio_postgres::Client;
 
@@ -397,8 +397,8 @@ async fn copy_batch(
         schema, table, col_list
     );
 
-    let mut src_stream = src_conn.copy_out(&src_query).await?;
-    let mut dst_sink = dst_conn.copy_in(&dst_query).await?;
+    let src_stream = src_conn.copy_out(&src_query).await?;
+    let dst_sink = dst_conn.copy_in(&dst_query).await?;
     // Wrap both the stream and sink with `pin!`
     let mut src_stream = pin!(src_stream);
     let mut dst_sink = pin!(dst_sink);
