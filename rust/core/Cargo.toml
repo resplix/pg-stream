@@ -19,3 +19,4 @@ byteorder = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 md-5 = { workspace = true }
+pg_walstream = { workspace = true }
