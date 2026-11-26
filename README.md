@@ -10,10 +10,10 @@
 
 The core idea is simple: PostgreSQL already gives us MVCC snapshots, CTIDs, page layout, WAL, and replication protocols. The open question is whether those primitives can be composed into a faster, safer, more parallel data movement layer than the default table-oriented backup model.
 
-This repository is intentionally split into two tracks:
+This repository is developed in two phases across git branches:
 
-* `go/` for the first working prototype and orchestration layer
-* `rust/` for later high-throughput parsing and streaming experiments
+* `go-prototype` branch: Houses the original Go Phase 1 working prototype, orchestration layer, and verification tests.
+* `main` branch: Houses the active Rust production engine (`rust/`), focused on high-throughput CTID sharding, crash-resumable checkpoints, Merkle tree proofs, and WAL streaming.
 
 ## Why It Exists
 
@@ -53,32 +53,32 @@ The current research model is:
 * exported snapshots are the consistency anchor
 * WAL is the correctness and incremental-update layer
 
-## Repository Layout
+## Repository Layout (`main` branch)
 
 ```text
 pg-stream/
 ├── README.md
-├── go/
-│   ├── cmd/
-│   │   ├── coordinator/
-│   │   └── worker/
-│   ├── internal/
-│   │   ├── pg/
-│   │   ├── scan/
-│   │   └── snapshot/
-│   └── go.mod
+├── docs/
+│   └── postgres-internals.md
 └── rust/
+    ├── Cargo.toml
+    ├── core/               # Sharding, CTID, checkpoints, Merkle tree, WAL replication
+    ├── cli/                # CLI frontend: migrate, wal-stream, verify
+    ├── coordinator/        # Standalone coordinator binary
+    └── worker/             # Standalone worker binary
 ```
 
-## Go Prototype Shape
+*(Note: The Go prototype files described below are located on the `go-prototype` git branch).*
 
-The Go scaffold is split into three responsibilities:
+## Go Prototype Shape (`go-prototype` branch)
+
+The Go scaffold was split into three responsibilities:
 
 * `cmd/coordinator`: plans a snapshot, builds partitions, and assigns work
 * `cmd/worker`: receives a partition and executes the scan
 * `internal/*`: shared types for PostgreSQL metadata, snapshot state, and scan partitioning
 
-This keeps the first implementation small enough to validate the idea before adding WAL replay, restore orchestration, or distributed coordination.
+This validated the scanning primitive in Phase 1 before moving to the Rust production engine on `main`.
 
 ## Research Questions
 
@@ -91,13 +91,16 @@ This keeps the first implementation small enough to validate the idea before add
 
 ## Current Status
 
-This repository is in the research-and-prototype phase.
-
-The goal is to document the architecture, prove the first scanning primitive in Go, and only then expand into restore and streaming work.
+Phase 1 (Go prototype) is complete on the `go-prototype` branch. Active development is focused on the Rust production engine on `main`.
 
 ---
 
-## Quickstart — Phase 1 (Go Prototype)
+## Quickstart — Phase 1 (Go Prototype on `go-prototype` branch)
+
+To run the Go prototype, switch to the `go-prototype` branch:
+```bash
+git checkout go-prototype
+```
 
 ### Prerequisites
 
@@ -189,30 +192,34 @@ NOTICE:  film                 : 1000 rows
 
 ---
 
-## Repository Layout
+## Repository Layout (Branch Structure)
 
+### `main` (Rust Production Workspace)
 ```
 pg-stream/
 ├── README.md
+├── docs/
+│   └── postgres-internals.md     # CTID, WAL, proto_version matrix, compatibility
+└── rust/
+    ├── Cargo.toml                # Workspace definition
+    ├── core/                     # CTID, sharding, checkpoints, Merkle tree, WAL replication
+    ├── cli/                      # CLI binary: migrate, wal-stream, verify
+    ├── coordinator/              # Coordinator binary
+    └── worker/                   # Worker binary
+```
+
+### `go-prototype` (Archived Go Validation Prototype)
+```
+pg-stream/
 ├── docker/
 │   └── docker-compose.yml        # source (5432) + target (5433) PostgreSQL 16
 ├── go/
-│   ├── cmd/
-│   │   ├── coordinator/          # original prototype (reference)
-│   │   └── pg-stream/            # Phase 1 CLI: migrate | wal-stream | verify
-│   ├── internal/
-│   │   ├── ctid/                 # CTID type, Parse/String, block range helpers
-│   │   ├── shard/                # Shard planner + atomic JSON checkpoints
-│   │   ├── migrate/              # Migrator, verifier, SHA-256 Merkle tree
-│   │   ├── wal/                  # Logical replication decoder (pglogrepl)
-│   │   ├── pg/                   # Connection helpers + system catalog queries
-│   │   └── snapshot/             # MVCC snapshot export/import
+│   ├── cmd/                      # Coordinator & CLI
+│   ├── internal/                 # Snapshot, scan, ctid, shard, wal
 │   └── go.mod
-├── test/
-│   ├── setup-dvdrental.sh        # download + load dvdrental
-│   └── test-migration.sh         # end-to-end: migrate → verify → crash resume
-└── docs/
-    └── postgres-internals.md     # CTID, WAL, proto_version matrix, compatibility
+└── test/
+    ├── setup-dvdrental.sh        # download + load dvdrental
+    └── test-migration.sh         # end-to-end: migrate → verify → crash resume
 ```
 
 ---
