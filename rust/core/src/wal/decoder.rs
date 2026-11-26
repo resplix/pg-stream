@@ -168,7 +168,7 @@ impl Decoder {
             builder = builder.with_protocol_version(self.cfg.proto_version);
         }
         builder = builder.with_feedback_interval(self.cfg.standby_timeout);
-        let stream_cfg = builder.build();
+        let stream_cfg = builder;
 
         let stream = pg_walstream::LogicalReplicationStream::new(&self.cfg.source_dsn, stream_cfg)
             .await
