@@ -131,7 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             decoder.connect().await?;
             decoder.create_slot().await?;
 
-            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<pg_stream_core::wal::decoder::Change>(256);
 
             tokio::spawn(async move {
                 while let Some(c) = rx.recv().await {
