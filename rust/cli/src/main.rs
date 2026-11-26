@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use tokio_postgres::replication::PgLsn;
+use pg_stream_core::wal::decoder::PgLsn;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
