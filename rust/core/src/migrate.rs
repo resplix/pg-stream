@@ -4,7 +4,7 @@ use std::pin::pin;
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use md5::{Digest as Md5Digest, Md5};
-use sha2::{Sha256};
+use blake3;
 use tokio::sync::Mutex;
 use tokio_postgres::Client;
 
@@ -17,10 +17,10 @@ use crate::snapshot;
 // ---------------------------------------------------------------------------
 
 pub fn hash_pair(left: &[u8], right: &[u8]) -> Vec<u8> {
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     hasher.update(left);
     hasher.update(right);
-    hasher.finalize().to_vec()
+    hasher.finalize().as_bytes().to_vec()
 }
 
 pub fn merkle_root(mut hashes: Vec<Vec<u8>>) -> Vec<u8> {
@@ -67,9 +67,9 @@ impl BatchHasher {
         match hex::decode(hex_root) {
             Ok(b) => self.batch_roots.push(b),
             Err(_) => {
-                let mut hasher = Sha256::new();
+                let mut hasher = blake3::Hasher::new();
                 hasher.update(hex_root.as_bytes());
-                self.batch_roots.push(hasher.finalize().to_vec());
+                self.batch_roots.push(hasher.finalize().as_bytes().to_vec());
             }
         }
     }
@@ -419,16 +419,16 @@ async fn copy_batch(
     let row_slices = extract_binary_copy_rows(&buffer);
     let mut leaf_hashes = Vec::with_capacity(row_slices.len());
     for row in row_slices {
-        let mut hasher = Sha256::new();
+        let mut hasher = blake3::Hasher::new();
         hasher.update(row);
-        leaf_hashes.push(hasher.finalize().to_vec());
+        leaf_hashes.push(hasher.finalize().as_bytes().to_vec());
     }
 
     let merkle_root_hex = if leaf_hashes.is_empty() {
         // Fallback: hash the batch buffer
-        let mut hasher = Sha256::new();
+        let mut hasher = blake3::Hasher::new();
         hasher.update(&buffer);
-        hex::encode(hasher.finalize())
+        hex::encode(hasher.finalize().as_bytes())
     } else {
         build_merkle_root_from_leaves(leaf_hashes)
     };
