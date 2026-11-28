@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "core",
-    "cli",
+    "cmd/cli",
     "coordinator",
     "worker"
 ]
