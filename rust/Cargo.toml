@@ -26,3 +26,4 @@ thiserror = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 md-5 = "0.10"
 pg_walstream = { version = "0.10", default-features = true }
+blake3 = "1.8.8"
