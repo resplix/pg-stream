@@ -46,6 +46,7 @@ pub const MIN_PG_VERSION_FOR_PROTO: &[(u32, i32)] = &[
     (PROTO_V4, 160_000),
 ];
 
+#[allow(dead_code)]
 fn min_pg_version_for(proto: u32) -> Option<i32> {
     MIN_PG_VERSION_FOR_PROTO
         .iter()
@@ -72,7 +73,7 @@ pub fn max_supported_proto(server_version_num: i32) -> u32 {
 /// Returns the proto_version to request given the server version and the
 /// maximum version the client wants to use:
 ///
-///     min(max_client_version, max_supported_proto(server_version_num))
+/// `min(max_client_version, max_supported_proto(server_version_num))`
 ///
 /// Returns 0 if the server does not support any proto_version.
 pub fn negotiate(server_version_num: i32, max_client_version: u32) -> u32 {

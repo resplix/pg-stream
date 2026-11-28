@@ -2,7 +2,10 @@
 
 > Verifiable Change Data Capture for PostgreSQL — CTID-sharded snapshots,
 > per-shard crash-resumable checkpoints, WAL logical replication, and Merkle
-> integrity proofs.  Go prototype → Rust production port.
+> integrity proofs.
+
+> [!NOTE]
+> **Go Prototype Branch**: The initial Go prototype has been moved to the [`go-prototype`](https://github.com/resplix/pg-stream/tree/go-prototype) branch. The `main` branch contains the high-throughput, production Rust implementation.
 
 ## What This Is
 
@@ -10,11 +13,14 @@
 
 The core idea is simple: PostgreSQL already gives us MVCC snapshots, CTIDs, page layout, WAL, and replication protocols. The open question is whether those primitives can be composed into a faster, safer, more parallel data movement layer than the default table-oriented backup model.
 
+<<<<<<< HEAD
 This repository is developed in two phases across git branches:
 
 * `go-prototype` branch: Houses the original Go Phase 1 working prototype, orchestration layer, and verification tests.
 * `main` branch: Houses the active Rust production engine (`rust/`), focused on high-throughput CTID sharding, crash-resumable checkpoints, Merkle tree proofs, and WAL streaming.
 
+=======
+>>>>>>> 4a9c804 (chore: resolve merge conflict)
 ## Why It Exists
 
 The immediate motivation is enterprise backup and restore at TB scale.
@@ -30,20 +36,6 @@ Large PostgreSQL clusters tend to hit the same limits:
 
 > freeze a consistent snapshot, split a relation into safe physical partitions, scan those partitions in parallel, and later merge in WAL-backed changes where needed.
 
-## MVP Direction
-
-The first prototype should prove one thing before anything else:
-
-**Can a single PostgreSQL table be decomposed into snapshot-consistent page or CTID ranges and scanned in parallel without missing or duplicating rows?**
-
-If that works, the project can expand into:
-
-* parallel export
-* deterministic restore
-* WAL integration
-* CDC bootstrap
-* distributed worker coordination
-
 ## Working Hypotheses
 
 The current research model is:
@@ -58,6 +50,7 @@ The current research model is:
 ```text
 pg-stream/
 ├── README.md
+<<<<<<< HEAD
 ├── docs/
 │   └── postgres-internals.md
 └── rust/
@@ -73,11 +66,31 @@ pg-stream/
 ## Go Prototype Shape (`go-prototype` branch)
 
 The Go scaffold was split into three responsibilities:
+=======
+├── Makefile
+├── docker/
+│   └── docker-compose.yml        # PostgreSQL test containers
+├── rust/
+│   ├── Cargo.toml                # Workspace manifest
+│   ├── core/                     # Shared library (CTID, sharding, snapshots, Merkle proofs, WAL replication)
+│   ├── cli/                      # Unified CLI: migrate | wal-stream | verify
+│   ├── coordinator/              # Coordinator binary
+│   └── worker/                   # Shard worker binary
+├── test/
+│   ├── setup-dvdrental.sh        # Download and load dvdrental dataset
+│   └── test-migration.sh         # End-to-end migration and validation scripts
+└── docs/
+    └── postgres-internals.md     # In-depth technical documentation
+```
 
-* `cmd/coordinator`: plans a snapshot, builds partitions, and assigns work
-* `cmd/worker`: receives a partition and executes the scan
-* `internal/*`: shared types for PostgreSQL metadata, snapshot state, and scan partitioning
+*Branch Note:* The original Go prototype code is preserved on the [`go-prototype`](https://github.com/resplix/pg-stream/tree/go-prototype) branch.
 
+## Rust Architecture
+>>>>>>> 4a9c804 (chore: resolve merge conflict)
+
+The Rust workspace is organized into four members:
+
+<<<<<<< HEAD
 This validated the scanning primitive in Phase 1 before moving to the Rust production engine on `main`.
 
 ## Research Questions
@@ -101,44 +114,68 @@ To run the Go prototype, switch to the `go-prototype` branch:
 ```bash
 git checkout go-prototype
 ```
+=======
+* **`pg-stream-core`**: Core engine containing:
+  - `ctid`: Block and offset formatting and parsing.
+  - `shard`: Block-range partitioning and per-shard atomic JSON checkpoints.
+  - `snapshot`: MVCC snapshot export and synchronization.
+  - `migrate`: High-throughput parallel row copy and streaming Merkle tree batch hashing.
+  - `wal`: Logical replication decoder built on PostgreSQL's wire protocol (`pgoutput` via `pgwire-replication`), supporting `proto_version` negotiation, keepalives, and standby feedback.
+  - `pg`: Connection helpers and system catalog inspection.
+* **`pg-stream-cli`**: Unified CLI application with commands for `migrate`, `verify`, and `wal-stream`.
+* **`pg-stream-coordinator`**: Plans snapshots, slices tables into CTID partitions, and assigns shard ranges to workers.
+* **`pg-stream-worker`**: Receives an exported snapshot and block range to execute fast physical scans.
+
+---
+
+## Quickstart (Rust)
+>>>>>>> 4a9c804 (chore: resolve merge conflict)
 
 ### Prerequisites
 
 - Docker + Docker Compose
-- Go 1.21+
+- Rust 1.88+ (Edition 2024)
 - `pg_restore`, `psql`, `curl` (for dataset setup)
 - `make`
 
 ### 1. Start Infrastructure & Load Dataset
 
 ```bash
-# Start PostgreSQL containers
+# Start PostgreSQL containers (source on 5432, target on 5433)
 make db-start
 
-# Download and load dvdrental dataset (creates schema and data)
+# Download and load dvdrental dataset into source DB
 make dataset
 ```
 
-### 2. Run the Full Pipeline
-
-The Makefile includes an end-to-end test that builds the Go CLI, runs the migration, crashes it midway to test checkpoint resumption, finishes the migration, and runs the verifier.
+### 2. Build Rust Binaries
 
 ```bash
-make e2e
+make build-rust
+# or directly with Cargo:
+cargo build --release --manifest-path rust/Cargo.toml
 ```
 
-### 3. Individual CLI Commands (via Make)
-
-If you prefer to run things step-by-step:
+### 3. Run Migration & Verification
 
 ```bash
-make migrate      # Run CTID-sharded migration
-make verify       # Run Go MD5 and row count verifier
-make sql-count    # Run raw SQL row count on target DB
-make wal-stream   # Connect to logical replication slot and stream changes
+# Run CTID-sharded migration with 10 shards
+make migrate-rust
+
+# Verify row counts and MD5 hashes across source and target
+make verify-rust
+
+# Run visual SQL side-by-side verification
+make sql-verify-all
 ```
 
-### 4. Cleanup
+### 4. Stream WAL Changes (Logical Replication)
+
+```bash
+make wal-stream-rust
+```
+
+### 5. Cleanup
 
 ```bash
 make db-reset     # Stop containers and delete all volumes
@@ -192,6 +229,7 @@ NOTICE:  film                 : 1000 rows
 
 ---
 
+<<<<<<< HEAD
 ## Repository Layout (Branch Structure)
 
 ### `main` (Rust Production Workspace)
@@ -224,6 +262,8 @@ pg-stream/
 
 ---
 
+=======
+>>>>>>> 4a9c804 (chore: resolve merge conflict)
 ## Key Design Decisions
 
 | Decision | Rationale |
@@ -232,7 +272,7 @@ pg-stream/
 | MVCC snapshot export | All shards see the same consistent state |
 | Per-shard JSON checkpoints | Atomic write-rename; crash → resume in O(last_batch) |
 | SHA-256 Merkle tree | Tamper-evident batch proofs without re-reading source |
-| `pglogrepl` for WAL | Native Go, proto_version 1–4, keepalive handling |
+| `pgwire-replication` for WAL | Native async PostgreSQL wire protocol replication, proto_version negotiation, keepalive and standby feedback |
 | proto_version auto-negotiation | Supports PG 13–17 out of the box |
 
 ---

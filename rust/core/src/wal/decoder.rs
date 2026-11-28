@@ -10,7 +10,6 @@
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use futures::StreamExt;
 use thiserror::Error;
 
 /// PostgreSQL log sequence number, represented as its wire-format u64 value.
@@ -130,6 +129,44 @@ pub enum WalError {
 }
 
 // ---------------------------------------------------------------------------
+// pgoutput message constants
+// ---------------------------------------------------------------------------
+
+const MSG_BEGIN: u8 = b'B';
+const MSG_COMMIT: u8 = b'C';
+const MSG_ORIGIN: u8 = b'O';
+const MSG_RELATION: u8 = b'R';
+const MSG_TYPE: u8 = b'Y';
+const MSG_INSERT: u8 = b'I';
+const MSG_UPDATE: u8 = b'U';
+const MSG_DELETE: u8 = b'D';
+const MSG_TRUNCATE: u8 = b'T';
+const MSG_STREAM_START: u8 = b'S';
+const MSG_STREAM_STOP: u8 = b'E';
+const MSG_STREAM_COMMIT: u8 = b'c';
+const MSG_STREAM_ABORT: u8 = b'A';
+
+// PostgreSQL logical replication: CopyData first byte
+const COPYDATA_XLOGDATA: u8 = b'w';
+const COPYDATA_KEEPALIVE: u8 = b'k';
+
+// ---------------------------------------------------------------------------
+// Relation cache entry
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RelationInfo {
+    namespace: String,
+    relation_name: String,
+    columns: Vec<ColumnInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct ColumnInfo {
+    name: String,
+}
+
+// ---------------------------------------------------------------------------
 // Decoder
 // ---------------------------------------------------------------------------
 
@@ -202,54 +239,273 @@ impl Decoder {
         start_lsn: PgLsn,
         out: tokio::sync::mpsc::Sender<Change>,
     ) -> Result<(), WalError> {
-        let mut stream = self
-            .stream
-            .take()
-            .ok_or_else(|| WalError::Start("connect() must be called before start()".to_string()))?;
+        let mut proto = self.cfg.proto_version;
+        if proto < 1 {
+            proto = 1;
+        }
 
-        let start_pos = if start_lsn.0 > 0 {
-            Some(start_lsn.0)
-        } else {
-            None
-        };
+        let pub_list = self
+            .cfg
+            .publication_names
+            .iter()
+            .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(",");
 
-        stream
-            .start(start_pos)
+        let mut plugin_args = vec![
+            format!("proto_version '{}'", proto),
+            format!("publication_names '{}'", pub_list),
+        ];
+        if proto >= 2 {
+            plugin_args.push("messages 'true'".to_string());
+            plugin_args.push("streaming 'true'".to_string());
+        }
+
+        self.start_via_replication_stream(start_lsn, plugin_args, out)
             .await
-            .map_err(|e| WalError::Start(e.to_string()))?;
+    }
+
+    async fn start_via_replication_stream(
+        &mut self,
+        start_lsn: PgLsn,
+        plugin_args: Vec<String>,
+        out: tokio::sync::mpsc::Sender<Change>,
+    ) -> Result<(), WalError> {
+        let client = self.client.as_ref().expect("connect() first");
+        let sql = format!(
+            "START_REPLICATION SLOT {} LOGICAL {} ({})",
+            quote_ident(&self.cfg.slot_name),
+            start_lsn,
+            plugin_args.join(", ")
+        );
+
+        let stream = client
+            .copy_both_simple::<bytes::Bytes>(&sql)
+            .await
+            .map_err(WalError::Start)?;
 
         self.client_xlog_pos = start_lsn;
         self.last_status = Instant::now();
 
-        let cancel_token = pg_walstream::CancellationToken::new();
-        let mut event_stream = stream.into_stream(cancel_token);
+        self.receive_loop(stream, out).await
+    }
 
-        while let Some(result) = event_stream.next().await {
-            match result {
-                Ok(event) => {
-                    let lsn_val = event.lsn.value();
-                    self.client_xlog_pos = PgLsn::from(lsn_val);
+    async fn receive_loop<S>(
+        &mut self,
+        mut stream: S,
+        out: tokio::sync::mpsc::Sender<Change>,
+    ) -> Result<(), WalError>
+    where
+        S: Stream<Item = Result<Bytes, std::io::Error>>
+            + Sink<Bytes, Error = std::io::Error>
+            + Unpin,
+    {
+        loop {
+            if self.last_status.elapsed() > self.cfg.standby_timeout {
+                self.send_standby_status(&mut stream).await?;
+            }
 
-                    if let Some(change) = convert_change_event(&event) {
+            let recv = tokio::time::timeout(self.cfg.standby_timeout, stream.next()).await;
+
+            match recv {
+                Err(_elapsed) => {
+                    // Timeout — send keepalive and continue.
+                    self.send_standby_status(&mut stream).await?;
+                    continue;
+                }
+                Ok(None) => {
+                    return Err(WalError::StreamEnded);
+                }
+                Ok(Some(Err(e))) => {
+                    return Err(WalError::Io(e));
+                }
+                Ok(Some(Ok(data))) => {
+                    self.handle_copy_data(&data, &out).await?;
+                }
+            }
+        }
+    }
+
+    async fn handle_copy_data(
+        &mut self,
+        data: &Bytes,
+        out: &tokio::sync::mpsc::Sender<Change>,
+    ) -> Result<(), WalError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match data[0] {
+            COPYDATA_KEEPALIVE => {
+                let pka = parse_primary_keepalive(&data[1..])
+                    .map_err(|e| WalError::ParseKeepalive(e.to_string()))?;
+                if pka.reply_requested {
+                    self.last_status = Instant::now() - self.cfg.standby_timeout;
+                }
+            }
+            COPYDATA_XLOGDATA => {
+                let xld = parse_xlog_data(&data[1..])
+                    .map_err(|e| WalError::ParseXLogData(e.to_string()))?;
+
+                match self.decode_message(&xld) {
+                    Ok(Some(change)) => {
                         if out.send(change).await.is_err() {
                             return Ok(());
                         }
                     }
-
-                    event_stream.update_applied_lsn(lsn_val);
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "wal: decode warning");
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "wal: replication stream error");
+
+                if xld.wal_start > self.client_xlog_pos {
+                    self.client_xlog_pos = xld.wal_start;
                 }
             }
+            _ => {
+                tracing::debug!(first = data[0], "wal: unknown CopyData prefix");
+            }
         }
-
         Ok(())
     }
 
-    /// Returns the current client XLOG / LSN position.
-    pub fn current_lsn(&self) -> PgLsn {
-        self.client_xlog_pos
+    fn decode_message(&mut self, xld: &XLogData) -> Result<Option<Change>, WalError> {
+        if xld.wal_data.is_empty() {
+            return Ok(None);
+        }
+        let mut buf = xld.wal_data.clone();
+        let tag = buf.get_u8();
+
+        let mut change = Change {
+            kind: ChangeType::Insert,
+            schema: String::new(),
+            table: String::new(),
+            columns: Vec::new(),
+            new_values: Vec::new(),
+            old_values: Vec::new(),
+            lsn: xld.wal_start,
+            commit_time: None,
+        };
+
+        match tag {
+            MSG_BEGIN => {
+                let _final_lsn = buf.get_u64();
+                let _commit_ts = buf.get_i64();
+                let _xid = buf.get_u32();
+                Ok(None)
+            }
+            MSG_COMMIT => {
+                let _flags = buf.get_u8();
+                let _commit_lsn = buf.get_u64();
+                let _end_lsn = buf.get_u64();
+                let _commit_ts = buf.get_i64();
+                Ok(None)
+            }
+            MSG_RELATION => {
+                let rel = parse_relation(&mut buf)?;
+                self.relations.insert(rel.relation_id, rel.info);
+                Ok(None)
+            }
+            MSG_TYPE => Ok(None),
+            MSG_INSERT => {
+                let rel_id = buf.get_u32();
+                buf.advance(1); // 'N' marker
+                let rel = self
+                    .relations
+                    .get(&rel_id)
+                    .ok_or(WalError::UnknownRelation(rel_id))?
+                    .clone();
+                let (cols, vals) = decode_tuple(&mut buf, &rel)?;
+                change.kind = ChangeType::Insert;
+                change.schema = rel.namespace;
+                change.table = rel.relation_name;
+                change.columns = cols;
+                change.new_values = vals;
+                Ok(Some(change))
+            }
+            MSG_UPDATE => {
+                let rel_id = buf.get_u32();
+                let marker = buf.get_u8();
+                let rel = self
+                    .relations
+                    .get(&rel_id)
+                    .ok_or(WalError::UnknownRelation(rel_id))?
+                    .clone();
+
+                if marker == b'K' || marker == b'O' {
+                    let (_, old) = decode_tuple(&mut buf, &rel)?;
+                    change.old_values = old;
+                }
+                let n_marker = buf.get_u8();
+                if n_marker != b'N' {
+                    return Err(WalError::ParseLogical(format!(
+                        "expected 'N' marker, got {}",
+                        n_marker
+                    )));
+                }
+                let (cols, vals) = decode_tuple(&mut buf, &rel)?;
+                change.kind = ChangeType::Update;
+                change.schema = rel.namespace;
+                change.table = rel.relation_name;
+                change.columns = cols;
+                change.new_values = vals;
+                Ok(Some(change))
+            }
+            MSG_DELETE => {
+                let rel_id = buf.get_u32();
+                let marker = buf.get_u8();
+                let rel = self
+                    .relations
+                    .get(&rel_id)
+                    .ok_or(WalError::UnknownRelation(rel_id))?
+                    .clone();
+                if marker == b'K' || marker == b'O' {
+                    let (cols, old) = decode_tuple(&mut buf, &rel)?;
+                    change.kind = ChangeType::Delete;
+                    change.schema = rel.namespace;
+                    change.table = rel.relation_name;
+                    change.columns = cols;
+                    change.old_values = old;
+                    return Ok(Some(change));
+                }
+                Err(WalError::ParseLogical(format!(
+                    "unexpected delete marker {}",
+                    marker
+                )))
+            }
+            MSG_TRUNCATE => Ok(None),
+            MSG_STREAM_START | MSG_STREAM_STOP | MSG_STREAM_COMMIT | MSG_STREAM_ABORT
+            | MSG_ORIGIN => Ok(None),
+            other => {
+                tracing::debug!(tag = other, "wal: unknown logical message");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn send_standby_status<S>(
+        &mut self,
+        stream: &mut S,
+    ) -> Result<(), WalError>
+    where
+        S: Sink<Bytes, Error = std::io::Error> + Unpin,
+    {
+        let mut payload = Vec::with_capacity(34);
+        payload.push(b'r');
+        payload.extend_from_slice(&u64::from(self.client_xlog_pos).to_be_bytes());
+        payload.extend_from_slice(&u64::from(self.client_xlog_pos).to_be_bytes());
+        payload.extend_from_slice(&u64::from(self.client_xlog_pos).to_be_bytes());
+        let ts = Utc::now().timestamp_micros() - 946_684_800_000_000; // PG epoch
+        payload.extend_from_slice(&ts.to_be_bytes());
+        payload.push(0);
+
+        stream
+            .send(Bytes::from(payload))
+            .await
+            .map_err(WalError::Io)?;
+
+        self.last_status = Instant::now();
+        Ok(())
     }
 
     /// Terminates the replication connection.
@@ -263,82 +519,131 @@ impl Decoder {
 // Conversion helper
 // ---------------------------------------------------------------------------
 
-fn convert_change_event(event: &pg_walstream::ChangeEvent) -> Option<Change> {
-    let lsn = PgLsn::from(event.lsn.value());
+fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
 
-    // Serialize to generic json representation to extract columns and values
-    // ChangeEvent implements serde::Serialize across pg_walstream versions.
-    if let Ok(val) = serde_json::to_value(event) {
-        let event_type_str = val
-            .get("event_type")
-            .and_then(|v| v.as_str())
-            .or_else(|| val.get("type").and_then(|v| v.as_str()))
-            .unwrap_or("");
+struct PrimaryKeepalive {
+    reply_requested: bool,
+}
 
-        let (kind, is_change) = match event_type_str.to_uppercase().as_str() {
-            "INSERT" => (ChangeType::Insert, true),
-            "UPDATE" => (ChangeType::Update, true),
-            "DELETE" => (ChangeType::Delete, true),
-            _ => (ChangeType::Insert, false),
-        };
+fn parse_primary_keepalive(data: &[u8]) -> Result<PrimaryKeepalive, &'static str> {
+    if data.len() < 17 {
+        return Err("keepalive too short");
+    }
+    let _wal_end = u64::from_be_bytes(data[0..8].try_into().unwrap());
+    let _ts = i64::from_be_bytes(data[8..16].try_into().unwrap());
+    let flags = data[16];
+    Ok(PrimaryKeepalive {
+        reply_requested: (flags & 1) != 0,
+    })
+}
 
-        if is_change {
-            let schema = val
-                .get("schema")
-                .and_then(|v| v.as_str())
-                .unwrap_or("public")
-                .to_string();
-            let table = val
-                .get("table")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+struct XLogData {
+    wal_start: PgLsn,
+    _wal_end: PgLsn,
+    _ts: i64,
+    wal_data: Bytes,
+}
 
-            let mut columns = Vec::new();
-            let mut new_values = Vec::new();
-            let mut old_values = Vec::new();
+fn parse_xlog_data(data: &[u8]) -> Result<XLogData, &'static str> {
+    if data.len() < 24 {
+        return Err("xlogdata too short");
+    }
+    let wal_start = PgLsn::from(u64::from_be_bytes(data[0..8].try_into().unwrap()));
+    let wal_end = PgLsn::from(u64::from_be_bytes(data[8..16].try_into().unwrap()));
+    let ts = i64::from_be_bytes(data[16..24].try_into().unwrap());
+    Ok(XLogData {
+        wal_start,
+        _wal_end: wal_end,
+        _ts: ts,
+        wal_data: Bytes::copy_from_slice(&data[24..]),
+    })
+}
 
-            if let Some(row) = val
-                .get("new_row")
-                .or_else(|| val.get("row"))
-                .or_else(|| val.get("tuple"))
-            {
-                if let Some(obj) = row.as_object() {
-                    for (k, v) in obj {
-                        columns.push(k.clone());
-                        new_values.push(if v.is_null() {
-                            None
-                        } else {
-                            Some(v.to_string().trim_matches('"').to_string())
-                        });
-                    }
-                }
-            }
+struct Relation {
+    relation_id: u32,
+    info: RelationInfo,
+}
 
-            if let Some(row) = val.get("old_row").or_else(|| val.get("old_tuple")) {
-                if let Some(obj) = row.as_object() {
-                    for (_k, v) in obj {
-                        old_values.push(if v.is_null() {
-                            None
-                        } else {
-                            Some(v.to_string().trim_matches('"').to_string())
-                        });
-                    }
-                }
-            }
+fn parse_relation(buf: &mut Bytes) -> Result<Relation, WalError> {
+    let relation_id = buf.get_u32();
+    let namespace = read_cstr(buf)?;
+    let relation_name = read_cstr(buf)?;
+    let replica_identity = buf.get_u8();
+    let num_cols = buf.get_u16();
 
-            return Some(Change {
-                kind,
-                schema,
-                table,
-                columns,
-                new_values,
-                old_values,
-                lsn,
-                commit_time: None,
-            });
-        }
+    let mut columns = Vec::with_capacity(num_cols as usize);
+    for _ in 0..num_cols {
+        let flags = buf.get_u8();
+        let name = read_cstr(buf)?;
+        let _type_oid = buf.get_u32();
+        let _type_mod = buf.get_i32();
+        let _ = (flags, replica_identity);
+        columns.push(ColumnInfo { name });
     }
 
-    None
+    Ok(Relation {
+        relation_id,
+        info: RelationInfo {
+            namespace,
+            relation_name,
+            columns,
+        },
+    })
+}
+
+fn read_cstr(buf: &mut Bytes) -> Result<String, WalError> {
+    let mut end = 0;
+    while end < buf.len() {
+        if buf[end] == 0 {
+            break;
+        }
+        end += 1;
+    }
+    if end >= buf.len() {
+        return Err(WalError::ParseLogical("unterminated cstring".into()));
+    }
+    let s = String::from_utf8_lossy(&buf[..end]).into_owned();
+    buf.advance(end + 1); // skip nul
+    Ok(s)
+}
+
+fn decode_tuple(
+    buf: &mut Bytes,
+    rel: &RelationInfo,
+) -> Result<(Vec<String>, Vec<Option<String>>), WalError> {
+    let num_cols = buf.get_u16() as usize;
+    let mut cols = Vec::with_capacity(num_cols);
+    let mut vals = Vec::with_capacity(num_cols);
+    for _ in 0..num_cols {
+        let kind = buf.get_u8();
+        let val = match kind {
+            b'n' => None,
+            b'u' => Some("<unchanged-toast>".to_string()),
+            b't' => {
+                let len = buf.get_u32() as usize;
+                if buf.len() < len {
+                    return Err(WalError::ParseLogical("tuple value truncated".into()));
+                }
+                let s = String::from_utf8_lossy(&buf[..len]).into_owned();
+                buf.advance(len);
+                Some(s)
+            }
+            other => {
+                return Err(WalError::ParseLogical(format!(
+                    "unknown tuple column kind {}",
+                    other
+                )));
+            }
+        };
+        vals.push(val);
+    }
+    for c in &rel.columns {
+        cols.push(c.name.clone());
+    }
+    while cols.len() < vals.len() {
+        cols.push(String::new());
+    }
+    Ok((cols, vals))
 }
