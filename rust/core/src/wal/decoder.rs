@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use thiserror::Error;
+use std::io::Bytes;
 
 /// PostgreSQL log sequence number, represented as its wire-format u64 value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -500,7 +501,7 @@ impl Decoder {
         payload.push(0);
 
         stream
-            .send(Bytes::from(payload))
+            .send(Bytes::from(payload.try_into().unwrap()))
             .await
             .map_err(WalError::Io)?;
 
