@@ -13,14 +13,11 @@
 
 The core idea is simple: PostgreSQL already gives us MVCC snapshots, CTIDs, page layout, WAL, and replication protocols. The open question is whether those primitives can be composed into a faster, safer, more parallel data movement layer than the default table-oriented backup model.
 
-<<<<<<< HEAD
 This repository is developed in two phases across git branches:
 
 * `go-prototype` branch: Houses the original Go Phase 1 working prototype, orchestration layer, and verification tests.
 * `main` branch: Houses the active Rust production engine (`rust/`), focused on high-throughput CTID sharding, crash-resumable checkpoints, Merkle tree proofs, and WAL streaming.
 
-=======
->>>>>>> 4a9c804 (chore: resolve merge conflict)
 ## Why It Exists
 
 The immediate motivation is enterprise backup and restore at TB scale.
@@ -50,7 +47,6 @@ The current research model is:
 ```text
 pg-stream/
 ├── README.md
-<<<<<<< HEAD
 ├── docs/
 │   └── postgres-internals.md
 └── rust/
@@ -66,7 +62,6 @@ pg-stream/
 ## Go Prototype Shape (`go-prototype` branch)
 
 The Go scaffold was split into three responsibilities:
-=======
 ├── Makefile
 ├── docker/
 │   └── docker-compose.yml        # PostgreSQL test containers
@@ -86,11 +81,9 @@ The Go scaffold was split into three responsibilities:
 *Branch Note:* The original Go prototype code is preserved on the [`go-prototype`](https://github.com/resplix/pg-stream/tree/go-prototype) branch.
 
 ## Rust Architecture
->>>>>>> 4a9c804 (chore: resolve merge conflict)
 
 The Rust workspace is organized into four members:
 
-<<<<<<< HEAD
 This validated the scanning primitive in Phase 1 before moving to the Rust production engine on `main`.
 
 ## Research Questions
@@ -114,7 +107,6 @@ To run the Go prototype, switch to the `go-prototype` branch:
 ```bash
 git checkout go-prototype
 ```
-=======
 * **`pg-stream-core`**: Core engine containing:
   - `ctid`: Block and offset formatting and parsing.
   - `shard`: Block-range partitioning and per-shard atomic JSON checkpoints.
@@ -129,7 +121,6 @@ git checkout go-prototype
 ---
 
 ## Quickstart (Rust)
->>>>>>> 4a9c804 (chore: resolve merge conflict)
 
 ### Prerequisites
 
@@ -229,7 +220,6 @@ NOTICE:  film                 : 1000 rows
 
 ---
 
-<<<<<<< HEAD
 ## Repository Layout (Branch Structure)
 
 ### `main` (Rust Production Workspace)
@@ -262,8 +252,6 @@ pg-stream/
 
 ---
 
-=======
->>>>>>> 4a9c804 (chore: resolve merge conflict)
 ## Key Design Decisions
 
 | Decision | Rationale |
