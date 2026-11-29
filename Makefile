@@ -42,26 +42,26 @@ dataset:
 	bash test/setup-dvdrental.sh
 
 # Test phases
-test-all: build
-	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- test-all
+test-all: build-rust
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase all
 
-test-t0: build
-	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t0
+test-t0: build-rust
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t0
 
-test-t1: build
-	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t1
+test-t1: build-rust
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t1
 
-test-t2: build
-	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t2
+test-t2: build-rust
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t2
 
-test-t3: build
-	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t3
+test-t3: build-rust
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t3
 
-test-t4: build
-	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t4
+test-t4: build-rust
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t4
 
 build-rust:
-	cd rust && cargo build --release
+	cd rust && cargo build --release -p pg-stream-cli -p pg-stream-tests
 	cp rust/target/release/pg-stream rust/pg-stream 2>/dev/null || copy rust\target\release\pg-stream.exe rust\pg-stream.exe 2>nul || true
 
 
