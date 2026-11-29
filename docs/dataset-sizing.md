@@ -15,7 +15,7 @@ catalogs and WAL files.
 
 | Fixture group | Tables | Main heap bytes | Table bytes including TOAST | Index bytes | Total relation bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| dvdrental tables present (14; `customer` was replaced by TPC-H) | 3.39 MiB | 3.74 MiB | 2.87 MiB | **6.62 MiB** |
+| dvdrental tables present (`customer` was replaced by TPC-H) | 14 | 3.39 MiB | 3.74 MiB | 2.87 MiB | **6.62 MiB** |
 | pgbench scale 10 | 4 | 131.30 MiB | 131.45 MiB | 21.48 MiB | **152.93 MiB** |
 | IMDb fixtures | 2 | 1.442 GiB | 1.442 GiB | 384.44 MiB | **1.818 GiB** |
 | TPC-H scale 1 (includes the shared-name `customer` table) | 8 | 1.253 GiB | 1.254 GiB | 185.85 MiB | **1.435 GiB** |
