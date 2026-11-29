@@ -97,7 +97,7 @@ This validated the scanning primitive in Phase 1 before moving to the Rust produ
 
 ## Current Status
 
-Phase 1 (Go prototype) is complete on the `go-prototype` branch. The Rust workspace builds and its unit suite passes (20 tests). A Docker-backed T0 run copied its source tables, but full verification did not finish; T1–T4 have not been validated end to end. Treat the Rust engine as experimental, not production-ready. The verifier currently checks full-table counts and fingerprints; stored Merkle roots are not yet recomputed from the target. See [the Rust status and integration notes](rust/README.md) for limitations and the path toward a coordinator-friendly API.
+Phase 1 (Go prototype) is complete on the `go-prototype` branch. The Rust workspace unit suite passes (20 tests), and the root Docker-backed `make test-all` run completed its migration and verification: the reported migration processed 22,512,933 rows across 316 shards with zero shard failures, and the displayed table checks matched row counts and checksums. This validates the current local integration path against the configured datasets; it does not establish production readiness for distributed coordination or managed-provider deployments. The verifier checks full-table counts and fingerprints; stored migration Merkle roots are not yet recomputed from the target. See [the Rust status and integration notes](rust/README.md) for the integration boundary and remaining limitations.
 
 ---
 
