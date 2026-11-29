@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
 use tokio::process::Command;
@@ -109,11 +110,32 @@ async fn run_child(mut cmd: Command) -> Result<()> {
         .stderr(Stdio::inherit())
         .status()
         .await
-        .with_context(|| format!("spawning child process"))?;
+        .context("spawning child process")?;
     if !status.success() {
         return Err(anyhow!("child process exited with {status}"));
     }
     Ok(())
+}
+
+fn repository_path(path: &str) -> PathBuf {
+    let local = PathBuf::from(path);
+    if local.exists() {
+        local
+    } else {
+        Path::new("..").join(path)
+    }
+}
+
+fn pg_stream_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("PG_STREAM_BIN") {
+        return PathBuf::from(path);
+    }
+
+    ["./pg-stream", "./rust/target/release/pg-stream", "./target/release/pg-stream"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("./pg-stream"))
 }
 
 /// Build `docker exec ... <container> <program> <args>`.
@@ -132,7 +154,7 @@ fn docker_exec(container: &str, env_pgpassword: &str) -> Command {
 
 async fn setup_dvdrental() -> Result<()> {
     let mut cmd = Command::new("bash");
-    cmd.arg("../test/setup-dvdrental.sh");
+    cmd.arg(repository_path("test/setup-dvdrental.sh"));
     run_child(cmd).await
 }
 
@@ -242,7 +264,7 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
     let _ = dump_child.wait().await;
 
     // Run migration
-    let mut cmd = Command::new("./pg-stream");
+    let mut cmd = Command::new(pg_stream_binary());
     cmd.arg("migrate")
         .arg("--source")
         .arg(config.source_url())
@@ -263,7 +285,7 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
 // ============================================
 
 async fn verify_migration(config: &TestConfig) -> Result<()> {
-    let mut cmd = Command::new("./pg-stream");
+    let mut cmd = Command::new(pg_stream_binary());
     cmd.arg("verify")
         .arg("--source")
         .arg(config.source_url())
@@ -286,7 +308,7 @@ async fn start_cdc_stream(config: &TestConfig) -> Result<()> {
     }
     drop(client);
 
-    let mut cmd = Command::new("./pg-stream");
+    let mut cmd = Command::new(pg_stream_binary());
     cmd.arg("wal-stream")
         .arg("--source")
         .arg(config.source_url())
@@ -364,7 +386,7 @@ async fn setup_imdb(config: &TestConfig) -> Result<()> {
     }
 
     let mut cmd = Command::new("bash");
-    cmd.arg("../test/setup-imdb.sh");
+    cmd.arg(repository_path("test/setup-imdb.sh"));
     run_child(cmd).await
 }
 
@@ -388,7 +410,7 @@ async fn setup_tpch(config: &TestConfig, scale: i32) -> Result<()> {
     }
 
     let mut cmd = Command::new("bash");
-    cmd.arg("../test/setup-tpch.sh")
+    cmd.arg(repository_path("test/setup-tpch.sh"))
         .env("PGPASSWORD", &config.source_password)
         .env("SOURCE_USER", &config.source_user)
         .env("SOURCE_HOST", &config.source_host)
@@ -406,14 +428,6 @@ async fn setup_tpch(config: &TestConfig, scale: i32) -> Result<()> {
 fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
     // Clone-able config captured by each phase via move closures.
     let cfg = config.clone();
-
-    fn f<F, Fut>(f: F) -> PhaseFn
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
-    {
-        Box::new(move || Box::pin(f()) as PinBoxFut<Result<()>>)
-    }
 
     let c0 = cfg.clone();
     let c1 = cfg.clone();
@@ -539,7 +553,11 @@ async fn main() -> Result<()> {
 
         shards: 20,
         workers: 8,
-        checkpoint_dir: "../checkpoints".into(),
+        checkpoint_dir: if Path::new("rust").is_dir() {
+            "checkpoints".into()
+        } else {
+            "../checkpoints".into()
+        },
 
         pgbench_scale: cli.pgbench_scale,
         tpch_scale: cli.tpch_scale,
