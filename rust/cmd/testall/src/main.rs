@@ -586,41 +586,56 @@ async fn main() -> Result<()> {
         tpch_scale: cli.tpch_scale,
     };
 
-    let phases = build_phases(&config);
+    let run_outcome = tokio::select! {
+        res = async {
+            let phases = build_phases(&config);
 
-    for (i, phase) in phases.iter().enumerate() {
-        let phase_id = format!("t{i}");
-        if cli.phase != "all" && cli.phase != phase_id {
-            continue;
+            for (i, phase) in phases.iter().enumerate() {
+                let phase_id = format!("t{i}");
+                if cli.phase != "all" && cli.phase != phase_id {
+                    continue;
+                }
+
+                println!("\n╔══════════════════════════════════════════════════════════╗");
+                println!("║  {}", phase.name);
+                println!("╚══════════════════════════════════════════════════════════╝");
+
+                if let Some(setup) = &phase.setup {
+                    println!("▶ Setup...");
+                    setup().await.context("Setup failed")?;
+                }
+
+                if let Some(run) = &phase.run {
+                    println!("▶ Run...");
+                    let start = Instant::now();
+                    run().await.context("Run failed")?;
+                    println!("  Completed in {:?}", start.elapsed());
+                }
+
+                if let Some(verify) = &phase.verify {
+                    println!("▶ Verify...");
+                    verify().await.context("Verify failed")?;
+                }
+
+                println!("✓ Phase complete");
+            }
+
+            println!("\n╔══════════════════════════════════════════════════════════╗");
+            println!("║  ALL REQUESTED PHASES COMPLETE                           ║");
+            println!("╚══════════════════════════════════════════════════════════╝");
+            Ok::<(), anyhow::Error>(())
+        } => res,
+        sig = tokio::signal::ctrl_c() => {
+            match sig {
+                Ok(()) => {
+                    eprintln!("\n[signal] Received SIGINT (Ctrl+C); stopping harness and flushing logs...");
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
+            }
         }
-
-        println!("\n╔══════════════════════════════════════════════════════════╗");
-        println!("║  {}", phase.name);
-        println!("╚══════════════════════════════════════════════════════════╝");
-
-        if let Some(setup) = &phase.setup {
-            println!("▶ Setup...");
-            setup().await.context("Setup failed")?;
-        }
-
-        if let Some(run) = &phase.run {
-            println!("▶ Run...");
-            let start = Instant::now();
-            run().await.context("Run failed")?;
-            println!("  Completed in {:?}", start.elapsed());
-        }
-
-        if let Some(verify) = &phase.verify {
-            println!("▶ Verify...");
-            verify().await.context("Verify failed")?;
-        }
-
-        println!("✓ Phase complete");
-    }
-
-    println!("\n╔══════════════════════════════════════════════════════════╗");
-    println!("║  ALL REQUESTED PHASES COMPLETE                           ║");
-    println!("╚══════════════════════════════════════════════════════════╝");
+    };
+    run_outcome?;
     log_guard.finish()?;
     Ok(())
 }
