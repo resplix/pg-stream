@@ -152,6 +152,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         } => {
             let results = pg_stream_core::migrate::verify_all_tables(&source, &target, &schema).await?;
 
+            if results.is_empty() {
+                println!("verify: no user tables found in schema {schema:?}");
+                return Err("verify: nothing was checked".into());
+            }
+
             let mut all_ok = true;
             println!(
                 "{:<30} {:>10} {:>10} {:>8} {:>8}",
