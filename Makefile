@@ -60,6 +60,12 @@ test-t3: build-rust
 test-t4: build-rust
 	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t4
 
+verify: verify-rust
+
+verify-go:
+	@echo "The Go prototype is maintained on the go-prototype branch; checkout that branch to run its verifier."
+	@false
+
 build-rust:
 	cd rust && cargo build --release -p pg-stream-cli -p pg-stream-tests
 	cp rust/target/release/pg-stream rust/pg-stream 2>/dev/null || copy rust\target\release\pg-stream.exe rust\pg-stream.exe 2>nul || true
