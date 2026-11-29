@@ -850,6 +850,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg-stream-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
 name = "pg-stream-worker"
 version = "0.1.0"
 dependencies = [

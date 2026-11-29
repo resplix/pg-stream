@@ -219,6 +219,8 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
         .take()
         .ok_or_else(|| anyhow!("no stdout from pg_dump"))?;
 
+    let dump_stdio = Stdio::from(dump_stdout.into_owned_fd()?);
+
     let mut restore_cmd = docker_exec("pg-target", &config.target_password);
     restore_cmd
         .arg("psql")
@@ -229,7 +231,7 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
         .arg("-U")
         .arg(&config.target_user)
         .arg(&config.target_db)
-        .stdin(Stdio::from(dump_stdout))
+        .stdin(dump_stdio)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
@@ -428,30 +430,62 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
         TestPhase {
             name: "T0: dvdrental (3MB, Complex Types)".into(),
             setup: Some(Box::new(|| Box::pin(setup_dvdrental()))),
-            run: Some(Box::new(move || Box::pin(run_migration(&c0)))),
-            verify: Some(Box::new(move || Box::pin(verify_migration(&c1b)))),
+            run: Some(Box::new(move || {
+                let c = c0.clone();
+                Box::pin(async move { run_migration(&c).await })
+            })),
+            verify: Some(Box::new(move || {
+                let c = c1b.clone();
+                Box::pin(async move { verify_migration(&c).await })
+            })),
         },
         TestPhase {
             name: format!("T1: pgbench Scale {}", cfg.pgbench_scale),
             setup: Some(Box::new(move || {
-                Box::pin(setup_pgbench(&c1, cfg_scale_placeholder()))
+                let c = c1.clone();
+                let scale = c.pgbench_scale;
+                Box::pin(async move { setup_pgbench(&c, scale).await })
             })),
-            run: Some(Box::new(move || Box::pin(run_migration(&c2)))),
-            verify: Some(Box::new(move || Box::pin(verify_migration(&c2b)))),
+            run: Some(Box::new(move || {
+                let c = c2.clone();
+                Box::pin(async move { run_migration(&c).await })
+            })),
+            verify: Some(Box::new(move || {
+                let c = c2b.clone();
+                Box::pin(async move { verify_migration(&c).await })
+            })),
         },
         TestPhase {
             name: "T2: pgbench + Live Workload (CDC Streaming)".into(),
-            setup: Some(Box::new(move || Box::pin(start_cdc_stream(&c2c)))),
-            run: Some(Box::new(move || Box::pin(run_live_workload(&c3, 30)))),
-            verify: Some(Box::new(move || Box::pin(verify_cdc_stream(&c3b)))),
+            setup: Some(Box::new(move || {
+                let c = c2c.clone();
+                Box::pin(async move { start_cdc_stream(&c).await })
+            })),
+            run: Some(Box::new(move || {
+                let c = c3.clone();
+                Box::pin(async move { run_live_workload(&c, 30).await })
+            })),
+            verify: Some(Box::new(move || {
+                let c = c3b.clone();
+                Box::pin(async move { verify_cdc_stream(&c).await })
+            })),
         },
         TestPhase {
             name: "T3: IMDB (Realistic Data)".into(),
-            setup: Some(Box::new(move || Box::pin(setup_imdb(&c4)))),
-            run: Some(Box::new(move || Box::pin(run_migration(&c4b)))),
+            setup: Some(Box::new(move || {
+                let c = c4.clone();
+                Box::pin(async move { setup_imdb(&c).await })
+            })),
+            run: Some(Box::new(move || {
+                let c = c4b.clone();
+                Box::pin(async move { run_migration(&c).await })
+            })),
             verify: {
                 let cc = cfg.clone();
-                Some(Box::new(move || Box::pin(verify_migration(&cc))))
+                Some(Box::new(move || {
+                    let c = cc.clone();
+                    Box::pin(async move { verify_migration(&c).await })
+                }))
             },
         },
         TestPhase {
@@ -459,15 +493,24 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
             setup: {
                 let cc = cfg.clone();
                 let s = cfg.tpch_scale;
-                Some(Box::new(move || Box::pin(setup_tpch(&cc, s))))
+                Some(Box::new(move || {
+                    let c = cc.clone();
+                    Box::pin(async move { setup_tpch(&c, s).await })
+                }))
             },
             run: {
                 let cc = cfg.clone();
-                Some(Box::new(move || Box::pin(run_migration(&cc))))
+                Some(Box::new(move || {
+                    let c = cc.clone();
+                    Box::pin(async move { run_migration(&c).await })
+                }))
             },
             verify: {
                 let cc = cfg.clone();
-                Some(Box::new(move || Box::pin(verify_migration(&cc))))
+                Some(Box::new(move || {
+                    let c = cc.clone();
+                    Box::pin(async move { verify_migration(&c).await })
+                }))
             },
         },
     ]
