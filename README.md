@@ -5,7 +5,7 @@
 > integrity proofs.
 
 > [!NOTE]
-> **Go Prototype Branch**: The initial Go prototype has been moved to the [`go-prototype`](https://github.com/resplix/pg-stream/tree/go-prototype) branch. The `main` branch contains the high-throughput, production Rust implementation.
+> **Go Prototype Branch**: The initial Go prototype has been moved to the [`go-prototype`](https://github.com/resplix/pg-stream/tree/go-prototype) branch. The `main` branch contains the Rust implementation, which is still being validated and is not production-ready.
 
 ## What This Is
 
@@ -16,7 +16,7 @@ The core idea is simple: PostgreSQL already gives us MVCC snapshots, CTIDs, page
 This repository is developed in two phases across git branches:
 
 * `go-prototype` branch: Houses the original Go Phase 1 working prototype, orchestration layer, and verification tests.
-* `main` branch: Houses the active Rust production engine (`rust/`), focused on high-throughput CTID sharding, crash-resumable checkpoints, Merkle tree proofs, and WAL streaming.
+* `main` branch: Houses the active Rust implementation (`rust/`), focused on CTID-sharded copying, checkpoints, Merkle hashing, and WAL streaming. Production readiness is not yet established.
 
 ## Why It Exists
 
@@ -97,7 +97,7 @@ This validated the scanning primitive in Phase 1 before moving to the Rust produ
 
 ## Current Status
 
-Phase 1 (Go prototype) is complete on the `go-prototype` branch. Active development is focused on the Rust production engine on `main`.
+Phase 1 (Go prototype) is complete on the `go-prototype` branch. The Rust workspace builds and its unit suite passes (20 tests). A Docker-backed T0 run copied its source tables, but full verification did not finish; T1–T4 have not been validated end to end. Treat the Rust engine as experimental, not production-ready. The verifier currently checks full-table counts and fingerprints; stored Merkle roots are not yet recomputed from the target. See [the Rust status and integration notes](rust/README.md) for limitations and the path toward a coordinator-friendly API.
 
 ---
 
