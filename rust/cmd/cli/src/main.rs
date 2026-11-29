@@ -150,13 +150,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             target,
             schema,
         } => {
-            let results = pg_stream_core::migrate::verify_all_tables(&source, &target, &schema).await?;
-
-            if results.is_empty() {
-                println!("verify: no user tables found in schema {schema:?}");
-                return Err("verify: nothing was checked".into());
-            }
-
             let mut all_ok = true;
             println!(
                 "{:<30} {:>10} {:>10} {:>8} {:>8}",
@@ -164,16 +157,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             );
             println!("{}", "-".repeat(71));
 
-            for r in &results {
-                let rows_ok = if r.rows_match { "✓" } else { "✗" };
-                let sum_ok = if r.sum_match { "✓" } else { "✗" };
-                if !r.rows_match || !r.sum_match {
-                    all_ok = false;
-                }
-                println!(
-                    "{:<30} {:>10} {:>10} {:>8} {:>8}",
-                    r.table, r.src_rows, r.dst_rows, rows_ok, sum_ok
-                );
+            let results = pg_stream_core::migrate::verify_all_tables_with_callback(
+                &source,
+                &target,
+                &schema,
+                |r| {
+                    let rows_ok = if r.rows_match { "✓" } else { "✗" };
+                    let sum_ok = if r.sum_match { "✓" } else { "✗" };
+                    if !r.rows_match || !r.sum_match {
+                        all_ok = false;
+                    }
+                    println!(
+                        "{:<30} {:>10} {:>10} {:>8} {:>8}",
+                        r.table, r.src_rows, r.dst_rows, rows_ok, sum_ok
+                    );
+                },
+            )
+            .await?;
+
+            if results.is_empty() {
+                println!("verify: no user tables found in schema {schema:?}");
+                return Err("verify: nothing was checked".into());
             }
 
             if !all_ok {
