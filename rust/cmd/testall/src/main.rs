@@ -1,0 +1,542 @@
+use anyhow::{anyhow, Context, Result};
+use clap::Parser;
+use std::process::Stdio;
+use std::time::Instant;
+use tokio::process::Command;
+use tokio_postgres::NoTls;
+
+// ============================================
+// Config
+// ============================================
+
+#[derive(Debug, Clone)]
+struct TestConfig {
+    source_host: String,
+    source_port: u16,
+    source_db: String,
+    source_user: String,
+    source_password: String,
+
+    target_host: String,
+    target_port: u16,
+    target_db: String,
+    target_user: String,
+    target_password: String,
+
+    shards: u32,
+    workers: u32,
+    checkpoint_dir: String,
+
+    pgbench_scale: i32,
+    tpch_scale: i32,
+}
+
+impl TestConfig {
+    fn source_url(&self) -> String {
+        format!(
+            "postgres://{}:{}@{}:{}/{}?sslmode=disable",
+            self.source_user, self.source_password,
+            self.source_host, self.source_port, self.source_db
+        )
+    }
+
+    fn target_url(&self) -> String {
+        format!(
+            "postgres://{}:{}@{}:{}/{}?sslmode=disable",
+            self.target_user, self.target_password,
+            self.target_host, self.target_port, self.target_db
+        )
+    }
+}
+
+// ============================================
+// Phase definition (async closures via boxed futures)
+// ============================================
+
+type PhaseFn = Box<dyn Fn() -> PinBoxFut<Result<()>> + Send + Sync>;
+type PinBoxFut<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+struct TestPhase {
+    name: String,
+    setup: Option<PhaseFn>,
+    run: Option<PhaseFn>,
+    verify: Option<PhaseFn>,
+}
+
+// ============================================
+// CLI
+// ============================================
+
+#[derive(Parser, Debug)]
+#[command(name = "test-harness")]
+struct Cli {
+    /// Specific phase to run (all, t0, t1, t2, t3, t4)
+    #[arg(long, default_value = "all")]
+    phase: String,
+
+    /// Scale for pgbench (10 = ~150MB, 3000 = ~45GB)
+    #[arg(long = "pgbench-scale", default_value_t = 10)]
+    pgbench_scale: i32,
+
+    /// Scale for TPC-H (1 = ~1GB, 100 = ~100GB)
+    #[arg(long = "tpch-scale", default_value_t = 1)]
+    tpch_scale: i32,
+}
+
+// ============================================
+// Helpers
+// ============================================
+
+/// Open a connection, returning (client, connection-handle future).
+/// The caller must keep the connection future alive (spawn it) so the
+/// client keeps working.
+async fn connect(url: &str) -> Result<tokio_postgres::Client> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls)
+        .await
+        .context("connecting to postgres")?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            eprintln!("connection error: {e}");
+        }
+    });
+    Ok(client)
+}
+
+/// Run a child process attached to stdout/stderr.
+async fn run_child(mut cmd: Command) -> Result<()> {
+    let status = cmd
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .await
+        .with_context(|| format!("spawning child process"))?;
+    if !status.success() {
+        return Err(anyhow!("child process exited with {status}"));
+    }
+    Ok(())
+}
+
+/// Build `docker exec ... <container> <program> <args>`.
+fn docker_exec(container: &str, env_pgpassword: &str) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.arg("exec")
+        .arg("-e")
+        .arg(format!("PGPASSWORD={env_pgpassword}"))
+        .arg(container);
+    cmd
+}
+
+// ============================================
+// T0: dvdrental Setup
+// ============================================
+
+async fn setup_dvdrental() -> Result<()> {
+    let mut cmd = Command::new("bash");
+    cmd.arg("../test/setup-dvdrental.sh");
+    run_child(cmd).await
+}
+
+// ============================================
+// T1: pgbench Setup
+// ============================================
+
+async fn setup_pgbench(config: &TestConfig, scale: i32) -> Result<()> {
+    let client = connect(&config.source_url()).await?;
+
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_tables WHERE tablename = 'pgbench_accounts')",
+            &[],
+        )
+        .await?;
+    let exists: bool = row.get(0);
+
+    if exists {
+        eprintln!("  pgbench tables already exist, skipping generation");
+        return Ok(());
+    }
+
+    let mut cmd = docker_exec("pg-source", &config.source_password);
+    cmd.arg("pgbench")
+        .arg("-i")
+        .arg("-s")
+        .arg(scale.to_string())
+        .arg("-h")
+        .arg("localhost")
+        .arg("-p")
+        .arg("5432")
+        .arg("-U")
+        .arg(&config.source_user)
+        .arg(&config.source_db);
+
+    run_child(cmd).await
+}
+
+// ============================================
+// Migration Runner
+// ============================================
+
+async fn run_migration(config: &TestConfig) -> Result<()> {
+    let _ = std::fs::remove_dir_all(&config.checkpoint_dir);
+
+    // Clean target schema
+    {
+        let target_db = connect(&config.target_url()).await?;
+        if let Err(e) = target_db
+            .batch_execute(
+                "DROP SCHEMA public CASCADE; \
+                 CREATE SCHEMA public; \
+                 GRANT ALL ON SCHEMA public TO postgres; \
+                 GRANT ALL ON SCHEMA public TO public;",
+            )
+            .await
+        {
+            eprintln!("Warning: failed to drop schema on target: {e}");
+        }
+        // client + connection drop here (connection future is spawned; it
+        // will terminate when the client is dropped). To be safe, give it a tick.
+        drop(target_db);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Sync schema: pg_dump | psql
+    let mut dump_cmd = docker_exec("pg-source", &config.source_password);
+    dump_cmd
+        .arg("pg_dump")
+        .arg("-s")
+        .arg("-h")
+        .arg("localhost")
+        .arg("-p")
+        .arg("5432")
+        .arg("-U")
+        .arg(&config.source_user)
+        .arg(&config.source_db)
+        .stdout(Stdio::piped());
+
+    let mut dump_child = dump_cmd.spawn().context("starting pg_dump")?;
+    let dump_stdout = dump_child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("no stdout from pg_dump"))?;
+
+    let mut restore_cmd = docker_exec("pg-target", &config.target_password);
+    restore_cmd
+        .arg("psql")
+        .arg("-h")
+        .arg("localhost")
+        .arg("-p")
+        .arg("5432")
+        .arg("-U")
+        .arg(&config.target_user)
+        .arg(&config.target_db)
+        .stdin(Stdio::from(dump_stdout))
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let restore_status = restore_cmd.status().await.context("running psql restore")?;
+    if !restore_status.success() {
+        return Err(anyhow!("psql schema restore failed: {restore_status}"));
+    }
+    let _ = dump_child.wait().await;
+
+    // Run migration
+    let mut cmd = Command::new("./pg-stream");
+    cmd.arg("migrate")
+        .arg("--source")
+        .arg(config.source_url())
+        .arg("--target")
+        .arg(config.target_url())
+        .arg("--shards")
+        .arg(config.shards.to_string())
+        .arg("--workers")
+        .arg(config.workers.to_string())
+        .arg("--checkpoint-dir")
+        .arg(&config.checkpoint_dir);
+
+    run_child(cmd).await
+}
+
+// ============================================
+// Verification
+// ============================================
+
+async fn verify_migration(config: &TestConfig) -> Result<()> {
+    let mut cmd = Command::new("./pg-stream");
+    cmd.arg("verify")
+        .arg("--source")
+        .arg(config.source_url())
+        .arg("--target")
+        .arg(config.target_url());
+    run_child(cmd).await
+}
+
+// ============================================
+// T2: CDC Streaming
+// ============================================
+
+async fn start_cdc_stream(config: &TestConfig) -> Result<()> {
+    let client = connect(&config.source_url()).await?;
+    if let Err(e) = client
+        .batch_execute("CREATE PUBLICATION pgbench_pub FOR ALL TABLES")
+        .await
+    {
+        eprintln!("  Publication may already exist: {e}");
+    }
+    drop(client);
+
+    let mut cmd = Command::new("./pg-stream");
+    cmd.arg("wal-stream")
+        .arg("--source")
+        .arg(config.source_url())
+        .arg("--publication")
+        .arg("pgbench_pub")
+        .arg("--slot")
+        .arg("pg_stream_slot_pgbench")
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    // Spawn detached (mirrors Go's cmd.Start()).
+    let _child = cmd.spawn().context("starting wal-stream")?;
+    // NOTE: child handle dropped here — on most platforms this keeps the
+    // process running. If you need explicit lifetime management, store the
+    // handle in a shared state instead.
+
+    Ok(())
+}
+
+async fn run_live_workload(config: &TestConfig, seconds: u32) -> Result<()> {
+    let mut cmd = docker_exec("pg-source", &config.source_password);
+    cmd.arg("pgbench")
+        .arg("-c")
+        .arg("10")
+        .arg("-T")
+        .arg(seconds.to_string())
+        .arg("-h")
+        .arg("localhost")
+        .arg("-p")
+        .arg("5432")
+        .arg("-U")
+        .arg(&config.source_user)
+        .arg(&config.source_db);
+
+    run_child(cmd).await
+}
+
+async fn verify_cdc_stream(config: &TestConfig) -> Result<()> {
+    let client = connect(&config.source_url()).await?;
+
+    let row = client
+        .query_one(
+            "SELECT slot_name, \
+                    pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) \
+             FROM pg_replication_slots \
+             WHERE slot_name = 'pg_stream_slot_pgbench'",
+            &[],
+        )
+        .await?;
+
+    let slot_name: String = row.get(0);
+    let lag: String = row.get(1);
+
+    println!("  Slot: {slot_name}, WAL lag: {lag}");
+    Ok(())
+}
+
+// ============================================
+// T3: IMDB Setup
+// ============================================
+
+async fn setup_imdb(config: &TestConfig) -> Result<()> {
+    let client = connect(&config.source_url()).await?;
+
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_tables WHERE tablename = 'title_basics')",
+            &[],
+        )
+        .await?;
+    let exists: bool = row.get(0);
+    if exists {
+        eprintln!("  IMDB tables already exist, skipping");
+        return Ok(());
+    }
+
+    let mut cmd = Command::new("bash");
+    cmd.arg("../test/setup-imdb.sh");
+    run_child(cmd).await
+}
+
+// ============================================
+// T4: TPC-H Setup
+// ============================================
+
+async fn setup_tpch(config: &TestConfig, scale: i32) -> Result<()> {
+    let client = connect(&config.source_url()).await?;
+
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_tables WHERE tablename = 'lineitem')",
+            &[],
+        )
+        .await?;
+    let exists: bool = row.get(0);
+    if exists {
+        eprintln!("  TPC-H tables already exist, skipping");
+        return Ok(());
+    }
+
+    let mut cmd = Command::new("bash");
+    cmd.arg("../test/setup-tpch.sh")
+        .env("PGPASSWORD", &config.source_password)
+        .env("SOURCE_USER", &config.source_user)
+        .env("SOURCE_HOST", &config.source_host)
+        .env("SOURCE_PORT", config.source_port.to_string())
+        .env("SOURCE_DB", &config.source_db)
+        .env("SCALE", scale.to_string());
+
+    run_child(cmd).await
+}
+
+// ============================================
+// Phase table builder
+// ============================================
+
+fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
+    // Clone-able config captured by each phase via move closures.
+    let cfg = config.clone();
+
+    fn f<F, Fut>(f: F) -> PhaseFn
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        Box::new(move || Box::pin(f()) as PinBoxFut<Result<()>>)
+    }
+
+    let c0 = cfg.clone();
+    let c1 = cfg.clone();
+    let c1b = cfg.clone();
+    let c2 = cfg.clone();
+    let c2b = cfg.clone();
+    let c2c = cfg.clone();
+    let c3 = cfg.clone();
+    let c3b = cfg.clone();
+    let c4 = cfg.clone();
+    let c4b = cfg.clone();
+
+    vec![
+        TestPhase {
+            name: "T0: dvdrental (3MB, Complex Types)".into(),
+            setup: Some(Box::new(|| Box::pin(setup_dvdrental()))),
+            run: Some(Box::new(move || Box::pin(run_migration(&c0)))),
+            verify: Some(Box::new(move || Box::pin(verify_migration(&c1b)))),
+        },
+        TestPhase {
+            name: format!("T1: pgbench Scale {}", cfg.pgbench_scale),
+            setup: Some(Box::new(move || {
+                Box::pin(setup_pgbench(&c1, cfg_scale_placeholder()))
+            })),
+            run: Some(Box::new(move || Box::pin(run_migration(&c2)))),
+            verify: Some(Box::new(move || Box::pin(verify_migration(&c2b)))),
+        },
+        TestPhase {
+            name: "T2: pgbench + Live Workload (CDC Streaming)".into(),
+            setup: Some(Box::new(move || Box::pin(start_cdc_stream(&c2c)))),
+            run: Some(Box::new(move || Box::pin(run_live_workload(&c3, 30)))),
+            verify: Some(Box::new(move || Box::pin(verify_cdc_stream(&c3b)))),
+        },
+        TestPhase {
+            name: "T3: IMDB (Realistic Data)".into(),
+            setup: Some(Box::new(move || Box::pin(setup_imdb(&c4)))),
+            run: Some(Box::new(move || Box::pin(run_migration(&c4b)))),
+            verify: {
+                let cc = cfg.clone();
+                Some(Box::new(move || Box::pin(verify_migration(&cc))))
+            },
+        },
+        TestPhase {
+            name: format!("T4: TPC-H Scale {} (Complex FKs)", cfg.tpch_scale),
+            setup: {
+                let cc = cfg.clone();
+                let s = cfg.tpch_scale;
+                Some(Box::new(move || Box::pin(setup_tpch(&cc, s))))
+            },
+            run: {
+                let cc = cfg.clone();
+                Some(Box::new(move || Box::pin(run_migration(&cc))))
+            },
+            verify: {
+                let cc = cfg.clone();
+                Some(Box::new(move || Box::pin(verify_migration(&cc))))
+            },
+        },
+    ]
+}
+
+// ============================================
+// Main
+// ============================================
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let config = TestConfig {
+        source_host: "localhost".into(),
+        source_port: 5432,
+        source_db: "dvdrental".into(),
+        source_user: "postgres".into(),
+        source_password: "test".into(),
+
+        target_host: "localhost".into(),
+        target_port: 5433,
+        target_db: "dvdrental".into(),
+        target_user: "postgres".into(),
+        target_password: "test".into(),
+
+        shards: 20,
+        workers: 8,
+        checkpoint_dir: "../checkpoints".into(),
+
+        pgbench_scale: cli.pgbench_scale,
+        tpch_scale: cli.tpch_scale,
+    };
+
+    let phases = build_phases(&config);
+
+    for (i, phase) in phases.iter().enumerate() {
+        let phase_id = format!("t{i}");
+        if cli.phase != "all" && cli.phase != phase_id {
+            continue;
+        }
+
+        println!("\n╔══════════════════════════════════════════════════════════╗");
+        println!("║  {}", phase.name);
+        println!("╚══════════════════════════════════════════════════════════╝");
+
+        if let Some(setup) = &phase.setup {
+            println!("▶ Setup...");
+            setup().await.context("Setup failed")?;
+        }
+
+        if let Some(run) = &phase.run {
+            println!("▶ Run...");
+            let start = Instant::now();
+            run().await.context("Run failed")?;
+            println!("  Completed in {:?}", start.elapsed());
+        }
+
+        if let Some(verify) = &phase.verify {
+            println!("▶ Verify...");
+            verify().await.context("Verify failed")?;
+        }
+
+        println!("✓ Phase complete");
+    }
+
+    println!("\n╔══════════════════════════════════════════════════════════╗");
+    println!("║  ALL REQUESTED PHASES COMPLETE                           ║");
+    println!("╚══════════════════════════════════════════════════════════╝");
+
+    Ok(())
+}
