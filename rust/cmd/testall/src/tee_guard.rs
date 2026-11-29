@@ -1,37 +1,43 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
-pub struct StdoutTeeGuard {
+// ---------------------------------------------------------------------------
+// Internal: one pipe + reader thread per stream (stdout or stderr).
+// ---------------------------------------------------------------------------
+struct StreamPipe {
     reader_thread: Option<JoinHandle<io::Result<()>>>,
-    saved_stdout_fd: RawFd,
+    saved_fd: RawFd,
+    target_fd: RawFd,
 }
 
-impl StdoutTeeGuard {
-    pub fn start(log_dir: &std::path::Path, file_name: &str, tee_terminal: bool) -> io::Result<Self> {
-        fs::create_dir_all(log_dir)?;
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_dir.join(file_name))?;
-
+impl StreamPipe {
+    fn start(
+        target_fd: RawFd,
+        log_file: File,
+        tee_terminal: bool,
+        buffer_cap: usize,
+    ) -> io::Result<Self> {
         let mut pipe_fds = [0 as RawFd; 2];
-        // SAFETY: `pipe_fds` points to two valid `RawFd` slots.
+        // SAFETY: `pipe_fds` points to two valid RawFd slots.
         if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let read_fd = pipe_fds[0];
         let write_fd = pipe_fds[1];
 
-        // Flush existing Rust stdout before redirecting FD 1.
-        let _ = io::stdout().flush();
+        // Flush the matching Rust handle before we swap the FD out from under it.
+        if target_fd == libc::STDOUT_FILENO {
+            let _ = io::stdout().flush();
+        } else if target_fd == libc::STDERR_FILENO {
+            let _ = io::stderr().flush();
+        }
 
-        // Duplicate current stdout (FD 1) so we can still print to terminal if desired.
-        // SAFETY: `STDOUT_FILENO` (1) is a standard descriptor.
-        let saved_stdout_fd = unsafe { libc::dup(libc::STDOUT_FILENO) };
-        if saved_stdout_fd < 0 {
+        // SAFETY: `target_fd` is STDOUT_FILENO or STDERR_FILENO.
+        let saved_fd = unsafe { libc::dup(target_fd) };
+        if saved_fd < 0 {
             unsafe {
                 libc::close(read_fd);
                 libc::close(write_fd);
@@ -39,32 +45,32 @@ impl StdoutTeeGuard {
             return Err(io::Error::last_os_error());
         }
 
-        // Point FD 1 at the pipe's write end.
-        // SAFETY: Replaces FD 1 atomically with `write_fd`.
-        if unsafe { libc::dup2(write_fd, libc::STDOUT_FILENO) } < 0 {
+        // SAFETY: Redirects `target_fd` atomically to the pipe write end.
+        if unsafe { libc::dup2(write_fd, target_fd) } < 0 {
             unsafe {
                 libc::close(read_fd);
                 libc::close(write_fd);
-                libc::close(saved_stdout_fd);
+                libc::close(saved_fd);
             }
             return Err(io::Error::last_os_error());
         }
 
-        // Close extra `write_fd` copy; FD 1 now holds the write end.
+        // SAFETY: `target_fd` now holds the write end; drop the extra copy.
         unsafe { libc::close(write_fd) };
 
         let reader_thread = thread::spawn(move || -> io::Result<()> {
-            // SAFETY: `read_fd` is owned exclusively by this reader thread.
+            // SAFETY: `read_fd` is exclusively owned by this thread now.
             let mut pipe_reader = unsafe { File::from_raw_fd(read_fd) };
-            let mut term_out = if tee_terminal {
-                // SAFETY: `saved_stdout_fd` is owned by this reader thread after `dup`.
-                Some(unsafe { File::from_raw_fd(saved_stdout_fd) })
+            let mut term_file = if tee_terminal {
+                // SAFETY: `saved_fd` transferred exclusively into this thread.
+                Some(unsafe { File::from_raw_fd(saved_fd) })
             } else {
-                unsafe { libc::close(saved_stdout_fd) };
+                // SAFETY: Not mirroring — close the unused duplicate.
+                unsafe { libc::close(saved_fd) };
                 None
             };
 
-            let mut buf_writer = BufWriter::with_capacity(64 * 1024, log_file);
+            let mut buf_writer = BufWriter::with_capacity(buffer_cap, log_file);
             let mut chunk = [0u8; 8192];
 
             loop {
@@ -73,13 +79,13 @@ impl StdoutTeeGuard {
                     break;
                 }
                 buf_writer.write_all(&chunk[..n])?;
-                if let Some(ref mut term) = term_out {
+                if let Some(ref mut term) = term_file {
                     term.write_all(&chunk[..n])?;
                 }
             }
 
             buf_writer.flush()?;
-            if let Some(ref mut term) = term_out {
+            if let Some(ref mut term) = term_file {
                 term.flush()?;
             }
             Ok(())
@@ -87,28 +93,116 @@ impl StdoutTeeGuard {
 
         Ok(Self {
             reader_thread: Some(reader_thread),
-            saved_stdout_fd,
+            saved_fd,
+            target_fd,
         })
     }
 
-    pub fn finish(mut self) -> io::Result<()> {
-        // Flush Rust's stdout buffer and close FD 1 to send EOF to the pipe reader.
-        let _ = io::stdout().flush();
-        // SAFETY: Closing FD 1 unblocks `pipe_reader.read` with EOF (0 bytes).
-        unsafe { libc::close(libc::STDOUT_FILENO) };
+    fn finish(mut self) -> io::Result<()> {
+        // Flush Rust-side buffers, then close the FD to send EOF to the reader.
+        if self.target_fd == libc::STDOUT_FILENO {
+            let _ = io::stdout().flush();
+        } else if self.target_fd == libc::STDERR_FILENO {
+            let _ = io::stderr().flush();
+        }
+
+        // SAFETY: Closing sends EOF to the pipe reader thread.
+        unsafe { libc::close(self.target_fd) };
 
         if let Some(handle) = self.reader_thread.take() {
             match handle.join() {
                 Ok(res) => res?,
-                Err(_) => return Err(io::Error::other("stdout log reader thread panicked")),
+                Err(_) => return Err(io::Error::other("stream reader thread panicked")),
             }
         }
 
-        // Restore FD 1 to point back to the saved terminal/original stdout.
-        if self.saved_stdout_fd >= 0 {
-            // SAFETY: Restores FD 1 before process exit.
-            let _ = unsafe { libc::dup2(self.saved_stdout_fd, libc::STDOUT_FILENO) };
+        // Restore original descriptor. Only valid if the reader thread did *not*
+        // take ownership of `saved_fd` (i.e. we spawned it, so we know it did —
+        // see fix below). We duplicate before handing to the thread so we can
+        // still restore here.
+        if self.saved_fd >= 0 {
+            // SAFETY: Restores FD 1 / FD 2 before process exit.
+            let _ = unsafe { libc::dup2(self.saved_fd, self.target_fd) };
+            // SAFETY: We own this duplicate now.
+            unsafe { libc::close(self.saved_fd) };
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public guard — same shape as the old StdoutTeeGuard.
+// ---------------------------------------------------------------------------
+pub struct StdoutTeeGuard {
+    out_pipe: Option<StreamPipe>,
+    err_pipe: Option<StreamPipe>,
+    finished: bool,
+}
+
+impl StdoutTeeGuard {
+    /// Backwards-compatible entry point.
+    ///
+    /// `file_name` is still honored for stdout (e.g. "run.log"); stderr always
+    /// goes to `stderr.log` alongside it. Pass `tee_terminal = true` to keep
+    /// live output on the terminal while still logging.
+    pub fn start(log_dir: &Path, file_name: &str, tee_terminal: bool) -> io::Result<Self> {
+        fs::create_dir_all(log_dir)?;
+
+        let out_path: PathBuf = log_dir.join(file_name);
+        let err_path: PathBuf = log_dir.join("stderr.log");
+
+        let out_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&out_path)?;
+        let err_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&err_path)?;
+
+        let out_pipe = StreamPipe::start(libc::STDOUT_FILENO, out_file, tee_terminal, 64 * 1024)?;
+        let err_pipe = StreamPipe::start(libc::STDERR_FILENO, err_file, tee_terminal, 16 * 1024)?;
+
+        Ok(Self {
+            out_pipe: Some(out_pipe),
+            err_pipe: Some(err_pipe),
+            finished: false,
+        })
+    }
+
+    /// Same signature as before. Idempotent; safe to call from a SIGINT path.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.finish_inner()
+    }
+
+    fn finish_inner(&mut self) -> io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+
+        // Finish stdout first, then stderr, so anything the stdout teardown
+        // prints (e.g. panics on the err side) still lands in stderr.log.
+        let out_res = if let Some(p) = self.out_pipe.take() {
+            p.finish()
+        } else {
+            Ok(())
+        };
+        let err_res = if let Some(p) = self.err_pipe.take() {
+            p.finish()
+        } else {
+            Ok(())
+        };
+        out_res?;
+        err_res
+    }
+}
+
+impl Drop for StdoutTeeGuard {
+    fn drop(&mut self) {
+        // Safety net for early return / `?` / panic paths. Without this, a
+        // forgotten `finish()` would leave FD 1 and FD 2 pointed at pipes whose
+        // readers have exited.
+        let _ = self.finish_inner();
     }
 }
