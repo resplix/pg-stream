@@ -148,6 +148,16 @@ fn docker_exec(container: &str, env_pgpassword: &str) -> Command {
     cmd
 }
 
+fn docker_exec_with_stdin(container: &str, env_pgpassword: &str) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.arg("exec")
+        .arg("-i")
+        .arg("-e")
+        .arg(format!("PGPASSWORD={env_pgpassword}"))
+        .arg(container);
+    cmd
+}
+
 // ============================================
 // T0: dvdrental Setup
 // ============================================
@@ -243,7 +253,7 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
 
     let dump_stdio = Stdio::from(dump_stdout.into_owned_fd()?);
 
-    let mut restore_cmd = docker_exec("pg-target", &config.target_password);
+    let mut restore_cmd = docker_exec_with_stdin("pg-target", &config.target_password);
     restore_cmd
         .arg("psql")
         .arg("-h")
@@ -261,7 +271,10 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
     if !restore_status.success() {
         return Err(anyhow!("psql schema restore failed: {restore_status}"));
     }
-    let _ = dump_child.wait().await;
+    let dump_status = dump_child.wait().await.context("waiting for pg_dump")?;
+    if !dump_status.success() {
+        return Err(anyhow!("pg_dump schema export failed: {dump_status}"));
+    }
 
     // Run migration
     let mut cmd = Command::new(pg_stream_binary());
