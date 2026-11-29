@@ -170,7 +170,8 @@ impl Decoder {
         builder = builder.with_feedback_interval(self.cfg.standby_timeout);
         let stream_cfg = builder;
 
-        let stream = pg_walstream::LogicalReplicationStream::new(&self.cfg.source_dsn, stream_cfg)
+        let replication_dsn = replication_connection_dsn(&self.cfg.source_dsn);
+        let stream = pg_walstream::LogicalReplicationStream::new(&replication_dsn, stream_cfg)
             .await
             .map_err(|e| WalError::Connect(e.to_string()))?;
 
@@ -259,86 +260,133 @@ impl Decoder {
     }
 }
 
+/// `pg_walstream` requires a replication-protocol startup connection, while
+/// callers provide the ordinary PostgreSQL DSN used by the SQL client too.
+fn replication_connection_dsn(dsn: &str) -> String {
+    if dsn.contains("://") {
+        let separator = if dsn.contains('?') { '&' } else { '?' };
+        format!("{dsn}{separator}replication=database")
+    } else {
+        format!("{dsn} replication=database")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Conversion helper
 // ---------------------------------------------------------------------------
 
 fn convert_change_event(event: &pg_walstream::ChangeEvent) -> Option<Change> {
     let lsn = PgLsn::from(event.lsn.value());
+    use pg_walstream::EventType;
 
-    // Serialize to generic json representation to extract columns and values
-    // ChangeEvent implements serde::Serialize across pg_walstream versions.
-    if let Ok(val) = serde_json::to_value(event) {
-        let event_type_str = val
-            .get("event_type")
-            .and_then(|v| v.as_str())
-            .or_else(|| val.get("type").and_then(|v| v.as_str()))
-            .unwrap_or("");
+    let (kind, schema, table, new_row, old_row) = match &event.event_type {
+        EventType::Insert {
+            schema,
+            table,
+            data,
+            ..
+        } => (ChangeType::Insert, schema, table, Some(data), None),
+        EventType::Update {
+            schema,
+            table,
+            old_data,
+            new_data,
+            ..
+        } => (
+            ChangeType::Update,
+            schema,
+            table,
+            Some(new_data),
+            old_data.as_ref(),
+        ),
+        EventType::Delete {
+            schema,
+            table,
+            old_data,
+            ..
+        } => (ChangeType::Delete, schema, table, None, Some(old_data)),
+        _ => return None,
+    };
 
-        let (kind, is_change) = match event_type_str.to_uppercase().as_str() {
-            "INSERT" => (ChangeType::Insert, true),
-            "UPDATE" => (ChangeType::Update, true),
-            "DELETE" => (ChangeType::Delete, true),
-            _ => (ChangeType::Insert, false),
-        };
+    let mut columns = Vec::new();
+    let mut new_values = Vec::new();
+    let mut old_values = Vec::new();
 
-        if is_change {
-            let schema = val
-                .get("schema")
-                .and_then(|v| v.as_str())
-                .unwrap_or("public")
-                .to_string();
-            let table = val
-                .get("table")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let mut columns = Vec::new();
-            let mut new_values = Vec::new();
-            let mut old_values = Vec::new();
-
-            if let Some(row) = val
-                .get("new_row")
-                .or_else(|| val.get("row"))
-                .or_else(|| val.get("tuple"))
-            {
-                if let Some(obj) = row.as_object() {
-                    for (k, v) in obj {
-                        columns.push(k.clone());
-                        new_values.push(if v.is_null() {
-                            None
-                        } else {
-                            Some(v.to_string().trim_matches('"').to_string())
-                        });
-                    }
-                }
-            }
-
-            if let Some(row) = val.get("old_row").or_else(|| val.get("old_tuple")) {
-                if let Some(obj) = row.as_object() {
-                    for (_k, v) in obj {
-                        old_values.push(if v.is_null() {
-                            None
-                        } else {
-                            Some(v.to_string().trim_matches('"').to_string())
-                        });
-                    }
-                }
-            }
-
-            return Some(Change {
-                kind,
-                schema,
-                table,
-                columns,
-                new_values,
-                old_values,
-                lsn,
-                commit_time: None,
-            });
+    if let Some(row) = new_row {
+        for (name, value) in row.iter() {
+            columns.push(name.to_string());
+            new_values.push(column_value(value));
         }
     }
+    if let Some(row) = old_row {
+        old_values.extend(row.iter().map(|(_, value)| column_value(value)));
+    }
 
-    None
+    Some(Change {
+        kind,
+        schema: schema.to_string(),
+        table: table.to_string(),
+        columns,
+        new_values,
+        old_values,
+        lsn,
+        commit_time: None,
+    })
+}
+
+fn column_value(value: &pg_walstream::ColumnValue) -> Option<String> {
+    use pg_walstream::ColumnValue;
+
+    match value {
+        ColumnValue::Null => None,
+        ColumnValue::Text(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        ColumnValue::Binary(bytes) => Some(hex::encode(bytes)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChangeType, convert_change_event, replication_connection_dsn};
+
+    #[test]
+    fn replication_dsn_adds_uri_parameter() {
+        assert_eq!(
+            replication_connection_dsn("postgres://user:pass@localhost/db"),
+            "postgres://user:pass@localhost/db?replication=database"
+        );
+        assert_eq!(
+            replication_connection_dsn("postgres://user@localhost/db?sslmode=require"),
+            "postgres://user@localhost/db?sslmode=require&replication=database"
+        );
+    }
+
+    #[test]
+    fn replication_dsn_adds_keyword_parameter() {
+        assert_eq!(
+            replication_connection_dsn("host=localhost dbname=db user=user"),
+            "host=localhost dbname=db user=user replication=database"
+        );
+    }
+
+    #[test]
+    fn decodes_insert_event_from_typed_event_variant() {
+        use pg_walstream::{ChangeEvent, ColumnValue, Lsn, RowData};
+        use std::sync::Arc;
+
+        let mut row = RowData::new();
+        row.push(Arc::from("first_name"), ColumnValue::text("RustWalTest"));
+        row.push(Arc::from("last_name"), ColumnValue::text("Codex"));
+        let event = ChangeEvent::insert("public", "actor", 42, row, Lsn::new(123));
+
+        let change = convert_change_event(&event).expect("insert should decode");
+        assert_eq!(change.kind, ChangeType::Insert);
+        assert_eq!(change.schema, "public");
+        assert_eq!(change.table, "actor");
+        assert_eq!(change.columns, ["first_name", "last_name"]);
+        assert_eq!(
+            change.new_values,
+            [Some("RustWalTest".into()), Some("Codex".into())]
+        );
+        assert_eq!(change.lsn, super::PgLsn::from(123));
+    }
 }
