@@ -4,12 +4,12 @@
 
 help:
 	@echo "Available commands:"
-# 	@echo "  make test-all          - Run all test phases (T0-T4)"
-# 	@echo "  make test-t0           - T0: dvdrental (current baseline)"
-# 	@echo "  make test-t1           - T1: pgbench scale 10"
-# 	@echo "  make test-t2           - T2: pgbench + live workload (CDC)"
-# 	@echo "  make test-t3           - T3: IMDB"
-# 	@echo "  make test-t4           - T4: TPC-H scale 1"
+	@echo "  make test-all          - Run all test phases (T0-T4)"
+	@echo "  make test-t0           - T0: dvdrental (current baseline)"
+	@echo "  make test-t1           - T1: pgbench scale 10"
+	@echo "  make test-t2           - T2: pgbench + live workload (CDC)"
+	@echo "  make test-t3           - T3: IMDB"
+	@echo "  make test-t4           - T4: TPC-H scale 1"
 	@echo "  make db-start          - Start all PostgreSQL containers"
 	@echo "  make db-stop           - Stop all containers"
 	@echo "  make db-reset          - Stop and delete all volumes"
@@ -40,6 +40,25 @@ db-reset:
 
 dataset:
 	bash test/setup-dvdrental.sh
+
+# Test phases
+test-all: build
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- test-all
+
+test-t0: build
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t0
+
+test-t1: build
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t1
+
+test-t2: build
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t2
+
+test-t3: build
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t3
+
+test-t4: build
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- -phase t4
 
 build-rust:
 	cd rust && cargo build --release
