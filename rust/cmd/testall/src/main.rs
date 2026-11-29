@@ -6,6 +6,9 @@ use std::time::Instant;
 use tokio::process::Command;
 use tokio_postgres::NoTls;
 
+mod tee_guard;
+use tee_guard::StdoutTeeGuard;
+
 // ============================================
 // Config
 // ============================================
@@ -551,6 +554,13 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let log_dir = PathBuf::from("./test-logs").join(format!("run-{timestamp}"));
+    // Pass `true` to keep seeing `println!` on terminal, or `false` for quiet long runs.
+    let log_guard = StdoutTeeGuard::start(&log_dir, "harness.log", true)?;
+
     let config = TestConfig {
         source_host: "localhost".into(),
         source_port: 5432,
@@ -611,6 +621,6 @@ async fn main() -> Result<()> {
     println!("\n╔══════════════════════════════════════════════════════════╗");
     println!("║  ALL REQUESTED PHASES COMPLETE                           ║");
     println!("╚══════════════════════════════════════════════════════════╝");
-
+    log_guard.finish()?;
     Ok(())
 }
