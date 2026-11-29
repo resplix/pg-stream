@@ -499,6 +499,21 @@ pub async fn verify_all_tables(
     dst_dsn: &str,
     schema: &str,
 ) -> Result<Vec<VerifyResult>, Box<dyn std::error::Error + Send + Sync>> {
+    verify_all_tables_with_callback(src_dsn, dst_dsn, schema, |_| {}).await
+}
+
+/// Verify tables one at a time and invoke `on_result` as soon as each table is
+/// checked. This lets command-line callers show useful output during long
+/// verification runs without changing the result-collecting API.
+pub async fn verify_all_tables_with_callback<F>(
+    src_dsn: &str,
+    dst_dsn: &str,
+    schema: &str,
+    mut on_result: F,
+) -> Result<Vec<VerifyResult>, Box<dyn std::error::Error + Send + Sync>>
+where
+    F: FnMut(&VerifyResult),
+{
     let src_conn = pg::connect(src_dsn).await?;
     let dst_conn = pg::connect(dst_dsn).await?;
 
@@ -521,6 +536,7 @@ pub async fn verify_all_tables(
                 }
             }
         };
+        on_result(&res);
         results.push(res);
     }
 
