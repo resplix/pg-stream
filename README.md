@@ -7,11 +7,11 @@
 
 > Verifiable Change Data Capture for PostgreSQL — CTID-sharded snapshots,
 > per-shard crash-resumable checkpoints, WAL logical replication, and cryptographic BLAKE3 Merkle
-> integrity proofs. Written in rust.
+> integrity proofs. Written in Rust.
 
 
 > **Part of the [Resplix](https://resplix.com) verifiable data ecosystem.**  
-> Moving data across PostgresSQL? Use `pg-stream`. Moving data across MongoDB? Check out [`pg-stream`](https://github.com/resplix/pg-stream) for WiredTiger B-Tree chunk slicing.
+> Moving data across PostgreSQL? Use `pg-stream`. Moving data across MongoDB? Check out [`mongo-stream`](https://github.com/resplix/mongo-stream) for WiredTiger B-Tree chunk slicing.
 
 
 > [!NOTE]
