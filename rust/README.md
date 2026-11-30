@@ -16,8 +16,9 @@ confirm those fixes.
 
 The verifier checks full-table row counts and MD5 fingerprints. Migration
 checkpoints store batch Merkle roots, but verification does not recompute them
-from the target. T2 checks that a replication slot is active and reports WAL
-lag; it does not apply changes to a target or validate CDC data correctness.
+from the target. T2 checks that a replication slot is active and reports
+retained and unconfirmed WAL before removing its test slot; it does not apply
+changes to a target or validate CDC data correctness.
 Treat these as development checks, not production integrity guarantees. There
 is no published PostgreSQL compatibility matrix.
 
