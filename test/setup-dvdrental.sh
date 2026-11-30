@@ -57,28 +57,50 @@ PGPASSWORD="$SOURCE_PASS" pg_restore \
   -p "$SOURCE_PORT" \
   -U "$SOURCE_USER" \
   -d "$SOURCE_DB" \
+  --clean \
+  --if-exists \
+  --single-transaction \
+  --exit-on-error \
   --no-owner \
   --no-acl \
-  -v \
-  "$TAR_FILE" 2>&1 | grep -v "^pg_restore:" | tail -20 || true
+  "$TAR_FILE"
 
 info "dvdrental loaded into pg-source."
 
 # ─── Create publication for WAL streaming tests ──────────────────────────────
 info "Creating publication dvdrental_pub on pg-source..."
-PGPASSWORD="$SOURCE_PASS" psql \
+PUBLICATION_EXISTS=$(PGPASSWORD="$SOURCE_PASS" psql \
   -h "$SOURCE_HOST" \
   -p "$SOURCE_PORT" \
   -U "$SOURCE_USER" \
   -d "$SOURCE_DB" \
-  -c "CREATE PUBLICATION dvdrental_pub FOR ALL TABLES;" 2>/dev/null || \
-  info "(publication already exists, skipping)"
+  -X -v ON_ERROR_STOP=1 -tAq \
+  -c "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname='dvdrental_pub');")
+if [[ "$PUBLICATION_EXISTS" == "t" ]]; then
+  info "Publication already exists, reusing it."
+else
+  PGPASSWORD="$SOURCE_PASS" psql \
+    -h "$SOURCE_HOST" \
+    -p "$SOURCE_PORT" \
+    -U "$SOURCE_USER" \
+    -d "$SOURCE_DB" \
+    -X -v ON_ERROR_STOP=1 \
+    -c "CREATE PUBLICATION dvdrental_pub FOR ALL TABLES;"
+fi
 
 # ─── Mirror schema on pg-target ──────────────────────────────────────────────
 TARGET_HOST="${SOURCE_HOST}"
 TARGET_PORT="5433"
 
 info "Mirroring schema to pg-target..."
+PGPASSWORD="$SOURCE_PASS" psql \
+  -h "$TARGET_HOST" \
+  -p "$TARGET_PORT" \
+  -U "$SOURCE_USER" \
+  -d "$SOURCE_DB" \
+  -X -v ON_ERROR_STOP=1 \
+  -c "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO postgres; GRANT ALL ON SCHEMA public TO public;"
+
 PGPASSWORD="$SOURCE_PASS" pg_dump \
   -h "$SOURCE_HOST" \
   -p "$SOURCE_PORT" \
@@ -92,7 +114,7 @@ PGPASSWORD="$SOURCE_PASS" psql \
   -p "$TARGET_PORT" \
   -U "$SOURCE_USER" \
   -d "$SOURCE_DB" \
-  -q
+  -X -v ON_ERROR_STOP=1 -q
 
 info "Schema mirrored to pg-target."
 info ""
