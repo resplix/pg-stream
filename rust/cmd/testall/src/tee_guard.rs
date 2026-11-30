@@ -38,38 +38,54 @@ impl StreamPipe {
         // SAFETY: `target_fd` is STDOUT_FILENO or STDERR_FILENO.
         let saved_fd = unsafe { libc::dup(target_fd) };
         if saved_fd < 0 {
+            let err = io::Error::last_os_error();
             unsafe {
                 libc::close(read_fd);
                 libc::close(write_fd);
             }
-            return Err(io::Error::last_os_error());
+            return Err(err);
         }
+
+        // The reader thread needs its own descriptor for mirroring. Keep
+        // `saved_fd` in this struct so finish() can always restore the target.
+        let terminal_fd = if tee_terminal {
+            let fd = unsafe { libc::dup(saved_fd) };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                    libc::close(saved_fd);
+                }
+                return Err(err);
+            }
+            Some(fd)
+        } else {
+            None
+        };
 
         // SAFETY: Redirects `target_fd` atomically to the pipe write end.
         if unsafe { libc::dup2(write_fd, target_fd) } < 0 {
+            let err = io::Error::last_os_error();
             unsafe {
                 libc::close(read_fd);
                 libc::close(write_fd);
                 libc::close(saved_fd);
+                if let Some(fd) = terminal_fd {
+                    libc::close(fd);
+                }
             }
-            return Err(io::Error::last_os_error());
+            return Err(err);
         }
 
         // SAFETY: `target_fd` now holds the write end; drop the extra copy.
         unsafe { libc::close(write_fd) };
 
-        let reader_thread = thread::spawn(move || -> io::Result<()> {
-            // SAFETY: `read_fd` is exclusively owned by this thread now.
-            let mut pipe_reader = unsafe { File::from_raw_fd(read_fd) };
-            let mut term_file = if tee_terminal {
-                // SAFETY: `saved_fd` transferred exclusively into this thread.
-                Some(unsafe { File::from_raw_fd(saved_fd) })
-            } else {
-                // SAFETY: Not mirroring — close the unused duplicate.
-                unsafe { libc::close(saved_fd) };
-                None
-            };
-
+        // Wrap descriptors before spawning so a thread creation failure drops
+        // them instead of leaking the raw file descriptors.
+        let mut pipe_reader = unsafe { File::from_raw_fd(read_fd) };
+        let mut term_file = terminal_fd.map(|fd| unsafe { File::from_raw_fd(fd) });
+        let reader_thread = match thread::Builder::new().spawn(move || -> io::Result<()> {
             let mut buf_writer = BufWriter::with_capacity(buffer_cap, log_file);
             let mut chunk = [0u8; 8192];
 
@@ -89,7 +105,17 @@ impl StreamPipe {
                 term.flush()?;
             }
             Ok(())
-        });
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                unsafe {
+                    libc::close(target_fd);
+                    libc::dup2(saved_fd, target_fd);
+                    libc::close(saved_fd);
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             reader_thread: Some(reader_thread),
@@ -109,24 +135,28 @@ impl StreamPipe {
         // SAFETY: Closing sends EOF to the pipe reader thread.
         unsafe { libc::close(self.target_fd) };
 
-        if let Some(handle) = self.reader_thread.take() {
+        let reader_result = if let Some(handle) = self.reader_thread.take() {
             match handle.join() {
-                Ok(res) => res?,
-                Err(_) => return Err(io::Error::other("stream reader thread panicked")),
+                Ok(res) => res,
+                Err(_) => Err(io::Error::other("stream reader thread panicked")),
             }
-        }
+        } else {
+            Ok(())
+        };
 
-        // Restore original descriptor. Only valid if the reader thread did *not*
-        // take ownership of `saved_fd` (i.e. we spawned it, so we know it did —
-        // see fix below). We duplicate before handing to the thread so we can
-        // still restore here.
-        if self.saved_fd >= 0 {
-            // SAFETY: Restores FD 1 / FD 2 before process exit.
-            let _ = unsafe { libc::dup2(self.saved_fd, self.target_fd) };
-            // SAFETY: We own this duplicate now.
+        // Restore original descriptor from the duplicate retained by this struct.
+        let restore_result = if self.saved_fd >= 0 {
+            let result = if unsafe { libc::dup2(self.saved_fd, self.target_fd) } < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
             unsafe { libc::close(self.saved_fd) };
-        }
-        Ok(())
+            result
+        } else {
+            Ok(())
+        };
+        reader_result.and(restore_result)
     }
 }
 
@@ -161,7 +191,14 @@ impl StdoutTeeGuard {
             .open(&err_path)?;
 
         let out_pipe = StreamPipe::start(libc::STDOUT_FILENO, out_file, tee_terminal, 64 * 1024)?;
-        let err_pipe = StreamPipe::start(libc::STDERR_FILENO, err_file, tee_terminal, 16 * 1024)?;
+        let err_pipe =
+            match StreamPipe::start(libc::STDERR_FILENO, err_file, tee_terminal, 16 * 1024) {
+                Ok(pipe) => pipe,
+                Err(err) => {
+                    let _ = out_pipe.finish();
+                    return Err(err);
+                }
+            };
 
         Ok(Self {
             out_pipe: Some(out_pipe),
@@ -193,8 +230,7 @@ impl StdoutTeeGuard {
         } else {
             Ok(())
         };
-        out_res?;
-        err_res
+        out_res.and(err_res)
     }
 }
 

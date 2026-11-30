@@ -3,7 +3,7 @@ use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio_postgres::NoTls;
 
 mod tee_guard;
@@ -39,16 +39,22 @@ impl TestConfig {
     fn source_url(&self) -> String {
         format!(
             "postgres://{}:{}@{}:{}/{}?sslmode=disable",
-            self.source_user, self.source_password,
-            self.source_host, self.source_port, self.source_db
+            self.source_user,
+            self.source_password,
+            self.source_host,
+            self.source_port,
+            self.source_db
         )
     }
 
     fn target_url(&self) -> String {
         format!(
             "postgres://{}:{}@{}:{}/{}?sslmode=disable",
-            self.target_user, self.target_password,
-            self.target_host, self.target_port, self.target_db
+            self.target_user,
+            self.target_password,
+            self.target_host,
+            self.target_port,
+            self.target_db
         )
     }
 }
@@ -217,7 +223,7 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
     // Clean target schema
     {
         let target_db = connect(&config.target_url()).await?;
-        if let Err(e) = target_db
+        target_db
             .batch_execute(
                 "DROP SCHEMA public CASCADE; \
                  CREATE SCHEMA public; \
@@ -225,9 +231,7 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
                  GRANT ALL ON SCHEMA public TO public;",
             )
             .await
-        {
-            eprintln!("Warning: failed to drop schema on target: {e}");
-        }
+            .context("resetting target public schema")?;
         // client + connection drop here (connection future is spawned; it
         // will terminate when the client is dropped). To be safe, give it a tick.
         drop(target_db);
@@ -259,6 +263,9 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
     let mut restore_cmd = docker_exec_with_stdin("pg-target", &config.target_password);
     restore_cmd
         .arg("psql")
+        .arg("-X")
+        .arg("-v")
+        .arg("ON_ERROR_STOP=1")
         .arg("-h")
         .arg("localhost")
         .arg("-p")
@@ -314,16 +321,58 @@ async fn verify_migration(config: &TestConfig) -> Result<()> {
 // T2: CDC Streaming
 // ============================================
 
-async fn start_cdc_stream(config: &TestConfig) -> Result<()> {
+async fn ensure_cdc_publication(config: &TestConfig) -> Result<()> {
     let client = connect(&config.source_url()).await?;
-    if let Err(e) = client
-        .batch_execute("CREATE PUBLICATION pgbench_pub FOR ALL TABLES")
-        .await
-    {
-        eprintln!("  Publication may already exist: {e}");
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)",
+            &[&"pgbench_pub"],
+        )
+        .await?;
+    if row.get::<_, bool>(0) {
+        println!("  pgbench_pub already exists, reusing it");
+    } else {
+        client
+            .batch_execute("CREATE PUBLICATION pgbench_pub FOR ALL TABLES")
+            .await
+            .context("creating pgbench_pub publication")?;
     }
     drop(client);
 
+    Ok(())
+}
+
+async fn wait_for_cdc_slot(config: &TestConfig, child: &mut Child) -> Result<()> {
+    let client = connect(&config.source_url()).await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    loop {
+        if let Some(status) = child.try_wait().context("checking wal-stream process")? {
+            return Err(anyhow!(
+                "wal-stream exited before becoming active: {status}"
+            ));
+        }
+
+        let row = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_replication_slots \
+                 WHERE slot_name = $1 AND active)",
+                &[&"pg_stream_slot_pgbench"],
+            )
+            .await?;
+        if row.get::<_, bool>(0) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "wal-stream slot did not become active within 30 seconds"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+async fn run_cdc_workload(config: &TestConfig, seconds: u32) -> Result<()> {
     let mut cmd = Command::new(pg_stream_binary());
     cmd.arg("wal-stream")
         .arg("--source")
@@ -333,15 +382,32 @@ async fn start_cdc_stream(config: &TestConfig) -> Result<()> {
         .arg("--slot")
         .arg("pg_stream_slot_pgbench")
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
 
-    // Spawn detached (mirrors Go's cmd.Start()).
-    let _child = cmd.spawn().context("starting wal-stream")?;
-    // NOTE: child handle dropped here — on most platforms this keeps the
-    // process running. If you need explicit lifetime management, store the
-    // handle in a shared state instead.
+    let mut child = cmd.spawn().context("starting wal-stream")?;
+    let result = async {
+        wait_for_cdc_slot(config, &mut child).await?;
+        run_live_workload(config, seconds).await
+    }
+    .await;
 
-    Ok(())
+    // Stop and reap the stream in both success and error paths. kill_on_drop
+    // also covers cancellation when the harness receives Ctrl+C.
+    let stop_result = match child.try_wait().context("checking wal-stream process")? {
+        Some(status) => Err(anyhow!("wal-stream exited during the workload: {status}")),
+        None => match child.kill().await {
+            Ok(()) => Ok(()),
+            Err(_) if child.try_wait().ok().flatten().is_some() => Ok(()),
+            Err(err) => Err(err).context("stopping wal-stream"),
+        },
+    };
+
+    match (result, stop_result) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 async fn run_live_workload(config: &TestConfig, seconds: u32) -> Result<()> {
@@ -489,11 +555,11 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
             name: "T2: pgbench + Live Workload (CDC Streaming)".into(),
             setup: Some(Box::new(move || {
                 let c = c2c.clone();
-                Box::pin(async move { start_cdc_stream(&c).await })
+                Box::pin(async move { ensure_cdc_publication(&c).await })
             })),
             run: Some(Box::new(move || {
                 let c = c3.clone();
-                Box::pin(async move { run_live_workload(&c, 30).await })
+                Box::pin(async move { run_cdc_workload(&c, 30).await })
             })),
             verify: Some(Box::new(move || {
                 let c = c3b.clone();
