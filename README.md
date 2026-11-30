@@ -1,8 +1,18 @@
 # pg-stream
 
+[![Resplix Engine](https://img.shields.io/badge/Resplix-Ecosystem-0A84FF?style=flat-square&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAyTDIgN3YxMGwxMCA1IDEwLTVWN0wxMiAybTggMTQuNWwtOCA0LTgtNHYtOC41bDgtNCA4IDR2OC41eiIvPjwvc3ZnPg==)](https://resplix.com)
+[![MongoDB Sibling: mongo-stream]![MongoDB](https://img.shields.io/badge/-MongoDB-4DB33D?style=flat&logo=mongodb&logoColor=white)(https://github.com/resplix/mongo-stream)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
+
 > Verifiable Change Data Capture for PostgreSQL — CTID-sharded snapshots,
-> per-shard crash-resumable checkpoints, WAL logical replication, and Merkle
-> integrity proofs.
+> per-shard crash-resumable checkpoints, WAL logical replication, and cryptographic BLAKE3 Merkle
+> integrity proofs. Written in rust.
+
+
+> **Part of the [Resplix](https://resplix.com) verifiable data ecosystem.**  
+> Moving data across PostgresSQL? Use `pg-stream`. Moving data across MongoDB? Check out [`pg-stream`](https://github.com/resplix/pg-stream) for WiredTiger B-Tree chunk slicing.
+
 
 > [!NOTE]
 > **Go Prototype Branch**: The initial Go prototype has been moved to the [`go-prototype`](https://github.com/resplix/pg-stream/tree/go-prototype) branch. The `main` branch contains the Rust implementation, which is still being validated and is not production-ready.
