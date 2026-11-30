@@ -5,12 +5,21 @@ work partitioning and checkpoint/Merkle hashing prototypes.
 
 ## Status
 
-This Rust implementation is **not production ready yet**. The workspace builds
-and its current unit tests pass, but it has no end-to-end PostgreSQL test suite
-or published compatibility matrix. The verifier compares full-table row counts
-and MD5 fingerprints; the migration path stores batch Merkle roots but does not
-recompute them from the target during verification. Treat both as development
-checks, not production integrity guarantees.
+This Rust implementation is **not production ready yet**. The workspace has
+unit tests and the repository root provides a Docker-backed PostgreSQL harness
+(`make test-all`, phases T0–T4). A recorded run completed its migrations and
+reported matching counts and fingerprints for 28 tables, but the harness is
+manual rather than a maintained CI integration suite, and its prior run logged
+schema-restore errors that were not configured to stop `psql`. The harness now
+fails on restore SQL errors and manages the CDC process lifetime; rerun it to
+confirm those fixes.
+
+The verifier checks full-table row counts and MD5 fingerprints. Migration
+checkpoints store batch Merkle roots, but verification does not recompute them
+from the target. T2 checks that a replication slot is active and reports WAL
+lag; it does not apply changes to a target or validate CDC data correctness.
+Treat these as development checks, not production integrity guarantees. There
+is no published PostgreSQL compatibility matrix.
 
 ## Build and test
 
@@ -29,9 +38,11 @@ make verify SOURCE_DSN='postgres://user:pass@localhost:5432/source_db' \
   TARGET_DSN='postgres://user:pass@localhost:5433/target_db' SCHEMA=public
 ```
 
-`make verify-rust` is an alias. The CLI prints counts and match indicators for
-each source table, then exits nonzero for mismatches, query errors, or an empty
-source schema.
+`make verify-rust` is an alias in the Rust directory. The repository root has
+the Docker-backed integration targets (`make test-all` and `make test-t0` …
+`make test-t4`). The CLI prints counts and match indicators for each source
+table, then exits nonzero for mismatches, query errors, or an empty source
+schema.
 
 ## Current components
 
@@ -40,10 +51,9 @@ source schema.
 - `cmd/cli`: `migrate`, `verify`, and `wal-stream` commands.
 - `coordinator` and `worker`: early local prototypes, not a distributed
   scheduler/worker service.
-- `cmd/testall`: a PostgreSQL benchmark harness prototype; it currently assumes
-  Docker containers, setup scripts, and a built `./pg-stream` binary that are
-  not included in this Rust checkout. Its benchmark phases are not yet an
-  end-to-end validation path here.
+- `cmd/testall`: a manual Docker-backed migration and verification harness.
+  It uses the repository's root `test/` setup scripts and Docker Compose
+  services; the root `make build-rust` target builds the required binaries.
 
 ## Integration boundary for a larger coordinator
 

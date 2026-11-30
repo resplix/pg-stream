@@ -82,9 +82,9 @@ The Go scaffold was split into three responsibilities:
 
 ## Rust Architecture
 
-The Rust workspace is organized into four members:
-
-This validated the scanning primitive in Phase 1 before moving to the Rust production engine on `main`.
+The Rust workspace contains five crates: `core`, `cmd/cli`, `cmd/testall`,
+`coordinator`, and `worker`. The coordinator and worker are local prototypes;
+the Rust implementation is still under development.
 
 ## Research Questions
 
@@ -97,7 +97,18 @@ This validated the scanning primitive in Phase 1 before moving to the Rust produ
 
 ## Current Status
 
-Phase 1 (Go prototype) is complete on the `go-prototype` branch. The Rust workspace unit suite passes (20 tests), and the root Docker-backed `make test-all` run completed its migration and verification: the reported migration processed 22,512,933 rows across 316 shards with zero shard failures, and the displayed table checks matched row counts and checksums. This validates the current local integration path against the configured datasets; it does not establish production readiness for distributed coordination or managed-provider deployments. The verifier checks full-table counts and fingerprints; stored migration Merkle roots are not yet recomputed from the target. See [the Rust status and integration notes](rust/README.md) for the integration boundary and remaining limitations, and [dataset sizes and PostgreSQL physical sizing](docs/dataset-sizing.md) for the measured fixture footprint and CTID/page sizing model.
+Phase 1 (Go prototype) is complete on the `go-prototype` branch. A recorded
+Docker-backed `make test-all` run reported migrations of about 22.5 million rows
+with zero shard failures and matching count/fingerprint checks for 28 tables.
+The same run logged PostgreSQL schema-restore errors, which the harness did not
+previously make fatal, and its CDC child was left running after the workload.
+The harness now stops on restore SQL errors and manages that child; rerun it to
+confirm the changes. This local result does not establish production readiness
+for concurrent-write correctness, distributed coordination, or managed
+providers. Verification checks counts and fingerprints; migration Merkle roots
+are not recomputed from the target. See [the Rust status and integration
+notes](rust/README.md) and [dataset sizes and PostgreSQL physical
+sizing](docs/dataset-sizing.md).
 
 ---
 
