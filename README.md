@@ -137,7 +137,8 @@ git checkout go-prototype
 
 - Docker + Docker Compose
 - Rust 1.88+ (Edition 2024)
-- `pg_restore`, `psql`, `curl` (for dataset setup)
+- `psql`, `pg_isready`, `curl` (for dataset setup; `pg_restore` and `pg_dump`
+  run inside the PostgreSQL source container)
 - `make`
 
 ### 1. Start Infrastructure & Load Dataset
