@@ -19,6 +19,11 @@ pub fn new_relation(schema: String, table: String) -> Relation {
     Relation { schema, table }
 }
 
+/// Quotes a PostgreSQL identifier, escaping embedded double quotes.
+pub fn quote_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
 impl Relation {
     pub fn full_name(&self) -> String {
         if self.schema.is_empty() {

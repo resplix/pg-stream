@@ -382,19 +382,21 @@ async fn copy_batch(
     start_block: u32,
     end_block: u32,
 ) -> Result<(i64, String), Box<dyn std::error::Error + Send + Sync>> {
-    let quoted_cols: Vec<String> = cols
-        .iter()
-        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
-        .collect();
+    let quoted_cols: Vec<String> = cols.iter().map(|c| pg::quote_identifier(c)).collect();
     let col_list = quoted_cols.join(", ");
+    let relation = format!(
+        "{}.{}",
+        pg::quote_identifier(schema),
+        pg::quote_identifier(table)
+    );
 
     let src_query = format!(
-        "COPY (SELECT {} FROM \"{}\".\"{}\" WHERE ctid >= '({},0)'::tid AND ctid <= '({},65535)'::tid) TO STDOUT (FORMAT BINARY)",
-        col_list, schema, table, start_block, end_block
+        "COPY (SELECT {} FROM {} WHERE ctid >= '({},0)'::tid AND ctid <= '({},65535)'::tid) TO STDOUT (FORMAT BINARY)",
+        col_list, relation, start_block, end_block
     );
     let dst_query = format!(
-        "COPY \"{}\".\"{}\" ({}) FROM STDIN (FORMAT BINARY)",
-        schema, table, col_list
+        "COPY {} ({}) FROM STDIN (FORMAT BINARY)",
+        relation, col_list
     );
 
     let src_stream = src_conn.copy_out(&src_query).await?;
@@ -571,7 +573,12 @@ async fn row_count(
     schema: &str,
     table: &str,
 ) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
-    let query = format!("SELECT COUNT(*)::bigint FROM \"{}\".\"{}\"", schema, table);
+    let relation = format!(
+        "{}.{}",
+        pg::quote_identifier(schema),
+        pg::quote_identifier(table)
+    );
+    let query = format!("SELECT COUNT(*)::bigint FROM {relation}");
     let row = client.query_one(&query, &[]).await?;
     let count: i64 = row.get(0);
     Ok(count)
@@ -586,15 +593,15 @@ async fn table_checksum(
     if cols.is_empty() {
         return Err(format!("table {}.{} has no columns", schema, table).into());
     }
-    let quoted_cols: Vec<String> = cols
-        .iter()
-        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
-        .collect();
+    let quoted_cols: Vec<String> = cols.iter().map(|c| pg::quote_identifier(c)).collect();
     let order_by = quoted_cols.join(", ");
-    let query = format!(
-        "SELECT md5(t::text) FROM (SELECT * FROM \"{}\".\"{}\" ORDER BY {}) t",
-        schema, table, order_by
+    let relation = format!(
+        "{}.{}",
+        pg::quote_identifier(schema),
+        pg::quote_identifier(table)
     );
+    let query =
+        format!("SELECT md5(t::text) FROM (SELECT * FROM {relation} ORDER BY {order_by}) t");
     let rows = client.query(&query, &[]).await?;
     let mut hasher = Md5::new();
     for row in rows {
