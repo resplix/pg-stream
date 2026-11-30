@@ -281,8 +281,8 @@ pg-stream/
 | CTID sharding (not row-id) | Physical I/O locality; no index required |
 | MVCC snapshot export | All shards see the same consistent state |
 | Per-shard JSON checkpoints | Atomic write-rename; crash → resume in O(last_batch) |
-| SHA-256 Merkle tree | Tamper-evident batch proofs without re-reading source |
-| `pgwire-replication` for WAL | Native async PostgreSQL wire protocol replication, proto_version negotiation, keepalive and standby feedback |
+| BLAKE3 Merkle tree | Tamper-evident batch proofs without re-reading source |
+| `pg-walstream` for WAL | Native async PostgreSQL wire protocol replication, proto_version negotiation, keepalive and standby feedback |
 | proto_version auto-negotiation | Supports PG 13–17 out of the box |
 
 ---
