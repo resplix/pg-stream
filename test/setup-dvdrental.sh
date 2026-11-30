@@ -52,18 +52,32 @@ info "pg-source is ready."
 
 # ─── Load dvdrental into pg-source ──────────────────────────────────────────
 info "Restoring dvdrental into $SOURCE_DB..."
-PGPASSWORD="$SOURCE_PASS" pg_restore \
-  -h "$SOURCE_HOST" \
-  -p "$SOURCE_PORT" \
+docker exec -e PGPASSWORD="$SOURCE_PASS" pg-source psql \
+  -h localhost \
+  -p 5432 \
   -U "$SOURCE_USER" \
   -d "$SOURCE_DB" \
-  --clean \
-  --if-exists \
+  -X -v ON_ERROR_STOP=1 \
+  -c "DROP SCHEMA IF EXISTS public CASCADE;"
+
+DVDRental_RESTORE_FILE="/tmp/pg-stream-dvdrental-$$.tar"
+docker cp "$TAR_FILE" "pg-source:$DVDRental_RESTORE_FILE"
+cleanup_restore_archive() {
+  docker exec pg-source rm -f "$DVDRental_RESTORE_FILE" >/dev/null 2>&1 || true
+}
+trap cleanup_restore_archive EXIT
+docker exec -e PGPASSWORD="$SOURCE_PASS" pg-source pg_restore \
+  -h localhost \
+  -p 5432 \
+  -U "$SOURCE_USER" \
+  -d "$SOURCE_DB" \
   --single-transaction \
   --exit-on-error \
   --no-owner \
   --no-acl \
-  "$TAR_FILE"
+  "$DVDRental_RESTORE_FILE"
+cleanup_restore_archive
+trap - EXIT
 
 info "dvdrental loaded into pg-source."
 
@@ -101,9 +115,9 @@ PGPASSWORD="$SOURCE_PASS" psql \
   -X -v ON_ERROR_STOP=1 \
   -c "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO postgres; GRANT ALL ON SCHEMA public TO public;"
 
-PGPASSWORD="$SOURCE_PASS" pg_dump \
-  -h "$SOURCE_HOST" \
-  -p "$SOURCE_PORT" \
+docker exec -e PGPASSWORD="$SOURCE_PASS" pg-source pg_dump \
+  -h localhost \
+  -p 5432 \
   -U "$SOURCE_USER" \
   -d "$SOURCE_DB" \
   --schema-only \
