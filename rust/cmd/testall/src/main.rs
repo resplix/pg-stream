@@ -243,6 +243,7 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
     dump_cmd
         .arg("pg_dump")
         .arg("-s")
+        .arg("--no-publications")
         .arg("-h")
         .arg("localhost")
         .arg("-p")
