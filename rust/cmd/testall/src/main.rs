@@ -9,6 +9,8 @@ use tokio_postgres::NoTls;
 mod tee_guard;
 use tee_guard::StdoutTeeGuard;
 
+const CDC_SLOT_NAME: &str = "pg_stream_slot_pgbench";
+
 // ============================================
 // Config
 // ============================================
@@ -343,6 +345,31 @@ async fn ensure_cdc_publication(config: &TestConfig) -> Result<()> {
     Ok(())
 }
 
+async fn drop_inactive_cdc_slot(client: &tokio_postgres::Client) -> Result<()> {
+    let row = client
+        .query_opt(
+            "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
+            &[&CDC_SLOT_NAME],
+        )
+        .await?;
+    if let Some(row) = row {
+        let active: bool = row.get(0);
+        if active {
+            return Err(anyhow!(
+                "replication slot {CDC_SLOT_NAME} is active; refusing to drop a live slot"
+            ));
+        }
+        client
+            .query_one(
+                "SELECT pg_drop_replication_slot($1)",
+                &[&CDC_SLOT_NAME],
+            )
+            .await
+            .context("dropping inactive CDC test slot")?;
+    }
+    Ok(())
+}
+
 async fn wait_for_cdc_slot(config: &TestConfig, child: &mut Child) -> Result<()> {
     let client = connect(&config.source_url()).await?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -358,7 +385,7 @@ async fn wait_for_cdc_slot(config: &TestConfig, child: &mut Child) -> Result<()>
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM pg_replication_slots \
                  WHERE slot_name = $1 AND active)",
-                &[&"pg_stream_slot_pgbench"],
+                &[&CDC_SLOT_NAME],
             )
             .await?;
         if row.get::<_, bool>(0) {
@@ -374,6 +401,10 @@ async fn wait_for_cdc_slot(config: &TestConfig, child: &mut Child) -> Result<()>
 }
 
 async fn run_cdc_workload(config: &TestConfig, seconds: u32) -> Result<()> {
+    let client = connect(&config.source_url()).await?;
+    drop_inactive_cdc_slot(&client).await?;
+    drop(client);
+
     let mut cmd = Command::new(pg_stream_binary());
     cmd.arg("wal-stream")
         .arg("--source")
@@ -381,7 +412,7 @@ async fn run_cdc_workload(config: &TestConfig, seconds: u32) -> Result<()> {
         .arg("--publication")
         .arg("pgbench_pub")
         .arg("--slot")
-        .arg("pg_stream_slot_pgbench")
+        .arg(CDC_SLOT_NAME)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
@@ -404,11 +435,26 @@ async fn run_cdc_workload(config: &TestConfig, seconds: u32) -> Result<()> {
         },
     };
 
-    match (result, stop_result) {
+    let operation_result = match (result, stop_result) {
         (Err(err), _) => Err(err),
         (Ok(()), Err(err)) => Err(err),
         (Ok(()), Ok(())) => Ok(()),
+    };
+
+    if let Err(operation_err) = operation_result {
+        let cleanup_result = async {
+            let client = connect(&config.source_url()).await?;
+            drop_inactive_cdc_slot(&client).await
+        }
+        .await;
+        return match cleanup_result {
+            Ok(()) => Err(operation_err),
+            Err(cleanup_err) => Err(operation_err.context(format!(
+                "also failed to clean up the CDC test slot: {cleanup_err}"
+            ))),
+        };
     }
+    Ok(())
 }
 
 async fn run_live_workload(config: &TestConfig, seconds: u32) -> Result<()> {
@@ -431,21 +477,26 @@ async fn run_live_workload(config: &TestConfig, seconds: u32) -> Result<()> {
 
 async fn verify_cdc_stream(config: &TestConfig) -> Result<()> {
     let client = connect(&config.source_url()).await?;
-
     let row = client
-        .query_one(
-            "SELECT slot_name, \
-                    pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) \
-             FROM pg_replication_slots \
-             WHERE slot_name = 'pg_stream_slot_pgbench'",
-            &[],
+        .query_opt(
+            "SELECT \
+                 pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)), \
+                 pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) \
+             FROM pg_replication_slots WHERE slot_name = $1",
+            &[&CDC_SLOT_NAME],
         )
-        .await?;
+        .await?
+        .ok_or_else(|| anyhow!("CDC replication slot {CDC_SLOT_NAME} was not found"))?;
 
-    let slot_name: String = row.get(0);
-    let lag: String = row.get(1);
+    let retained_wal: Option<String> = row.get(0);
+    let unconfirmed_wal: Option<String> = row.get(1);
+    drop_inactive_cdc_slot(&client).await?;
 
-    println!("  Slot: {slot_name}, WAL lag: {lag}");
+    println!(
+        "  Slot: {CDC_SLOT_NAME}, WAL retained: {}, consumer unconfirmed: {} (test slot removed)",
+        retained_wal.unwrap_or_else(|| "unknown".into()),
+        unconfirmed_wal.unwrap_or_else(|| "unknown".into())
+    );
     Ok(())
 }
 
