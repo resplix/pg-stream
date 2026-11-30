@@ -1,8 +1,9 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio_postgres::NoTls;
 
@@ -142,11 +143,15 @@ fn pg_stream_binary() -> PathBuf {
         return PathBuf::from(path);
     }
 
-    ["./pg-stream", "./rust/target/release/pg-stream", "./target/release/pg-stream"]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("./pg-stream"))
+    [
+        "./pg-stream",
+        "./rust/target/release/pg-stream",
+        "./target/release/pg-stream",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|path| path.is_file())
+    .unwrap_or_else(|| PathBuf::from("./pg-stream"))
 }
 
 /// Build `docker exec ... <container> <program> <args>`.
@@ -345,6 +350,12 @@ async fn ensure_cdc_publication(config: &TestConfig) -> Result<()> {
     Ok(())
 }
 
+async fn setup_cdc(config: &TestConfig, scale: i32) -> Result<()> {
+    // T2 must also work as a standalone CI phase on a fresh database.
+    setup_pgbench(config, scale).await?;
+    ensure_cdc_publication(config).await
+}
+
 async fn drop_inactive_cdc_slot(client: &tokio_postgres::Client) -> Result<()> {
     let row = client
         .query_opt(
@@ -360,10 +371,7 @@ async fn drop_inactive_cdc_slot(client: &tokio_postgres::Client) -> Result<()> {
             ));
         }
         client
-            .query_one(
-                "SELECT pg_drop_replication_slot($1)",
-                &[&CDC_SLOT_NAME],
-            )
+            .query_one("SELECT pg_drop_replication_slot($1)", &[&CDC_SLOT_NAME])
             .await
             .context("dropping inactive CDC test slot")?;
     }
@@ -413,11 +421,25 @@ async fn run_cdc_workload(config: &TestConfig, seconds: u32) -> Result<()> {
         .arg("pgbench_pub")
         .arg("--slot")
         .arg(CDC_SLOT_NAME)
-        .stdout(Stdio::inherit())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
 
     let mut child = cmd.spawn().context("starting wal-stream")?;
+    let stdout = child.stdout.take().context("capturing wal-stream output")?;
+    let event_reader = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut events = Vec::new();
+        while let Some(line) = lines.next_line().await? {
+            if line.starts_with("[INSERT]")
+                || line.starts_with("[UPDATE]")
+                || line.starts_with("[DELETE]")
+            {
+                events.push(line);
+            }
+        }
+        Ok::<_, std::io::Error>(events)
+    });
     let result = async {
         wait_for_cdc_slot(config, &mut child).await?;
         run_live_workload(config, seconds).await
@@ -441,6 +463,11 @@ async fn run_cdc_workload(config: &TestConfig, seconds: u32) -> Result<()> {
         (Ok(()), Ok(())) => Ok(()),
     };
 
+    let events = event_reader
+        .await
+        .context("waiting for wal-stream event collector")?
+        .context("reading wal-stream events")?;
+
     if let Err(operation_err) = operation_result {
         let cleanup_result = async {
             let client = connect(&config.source_url()).await?;
@@ -454,6 +481,33 @@ async fn run_cdc_workload(config: &TestConfig, seconds: u32) -> Result<()> {
             ))),
         };
     }
+
+    let pgbench_events: Vec<_> = events
+        .iter()
+        .filter(|line| line.contains("public.pgbench_"))
+        .collect();
+    let inserts = pgbench_events
+        .iter()
+        .filter(|line| line.starts_with("[INSERT]"))
+        .count();
+    let updates = pgbench_events
+        .iter()
+        .filter(|line| line.starts_with("[UPDATE]"))
+        .count();
+    if inserts == 0 || updates == 0 {
+        let client = connect(&config.source_url()).await?;
+        drop_inactive_cdc_slot(&client)
+            .await
+            .context("cleaning up CDC slot after missing decoded events")?;
+        return Err(anyhow!(
+            "CDC did not decode expected pgbench changes ({} events, {inserts} inserts, {updates} updates)",
+            pgbench_events.len()
+        ));
+    }
+    println!(
+        "  CDC decoded {} pgbench changes ({inserts} inserts, {updates} updates)",
+        pgbench_events.len()
+    );
     Ok(())
 }
 
@@ -619,7 +673,8 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
             name: "T2: pgbench + Live Workload (CDC Streaming)".into(),
             setup: Some(Box::new(move || {
                 let c = c2c.clone();
-                Box::pin(async move { ensure_cdc_publication(&c).await })
+                let scale = c.pgbench_scale;
+                Box::pin(async move { setup_cdc(&c, scale).await })
             })),
             run: Some(Box::new(move || {
                 let c = c3.clone();
