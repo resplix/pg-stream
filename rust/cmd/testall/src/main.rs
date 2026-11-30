@@ -458,15 +458,27 @@ async fn setup_imdb(config: &TestConfig) -> Result<()> {
 
     let row = client
         .query_one(
-            "SELECT EXISTS (SELECT FROM pg_tables WHERE tablename = 'title_basics')",
+            "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'title_basics') \
+             AND EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'name_basics')",
             &[],
         )
         .await?;
-    let exists: bool = row.get(0);
-    if exists {
-        eprintln!("  IMDB tables already exist, skipping");
-        return Ok(());
+    let tables_exist: bool = row.get(0);
+    if tables_exist {
+        let row = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM public.title_basics) \
+                 AND EXISTS (SELECT 1 FROM public.name_basics)",
+                &[],
+            )
+            .await?;
+        let both_have_rows: bool = row.get(0);
+        if both_have_rows {
+            eprintln!("  IMDB tables already contain data, skipping setup");
+            return Ok(());
+        }
     }
+    drop(client);
 
     let mut cmd = Command::new("bash");
     cmd.arg(repository_path("test/setup-imdb.sh"));
