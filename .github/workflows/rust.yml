@@ -1,0 +1,29 @@
+name: Rust
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        working-directory: rust
+        run: cargo fmt --package pg-stream-tests -- --check
+      - name: Run workspace tests
+        working-directory: rust
+        run: cargo test --workspace
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run CDC integration phase on PostgreSQL 16
+        run: make test-t2
