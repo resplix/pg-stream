@@ -42,22 +42,22 @@ dataset:
 	bash test/setup-dvdrental.sh
 
 # Test phases
-test-all: build-rust
+test-all: build-rust db-start
 	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase all
 
-test-t0: build-rust
+test-t0: build-rust db-start
 	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t0
 
-test-t1: build-rust
+test-t1: build-rust db-start
 	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t1
 
-test-t2: build-rust
+test-t2: build-rust db-start
 	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t2
 
-test-t3: build-rust
+test-t3: build-rust db-start
 	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t3
 
-test-t4: build-rust
+test-t4: build-rust db-start
 	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t4
 
 verify: verify-rust
