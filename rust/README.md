@@ -5,22 +5,38 @@ work partitioning and checkpoint/Merkle hashing prototypes.
 
 ## Status
 
-This Rust implementation is **not production ready yet**. The workspace has
-unit tests and the repository root provides a Docker-backed PostgreSQL harness
-(`make test-all`, phases T0–T4). A recorded run completed its migrations and
-reported matching counts and fingerprints for 28 tables, but the harness is
-manual rather than a maintained CI integration suite, and its prior run logged
-schema-restore errors that were not configured to stop `psql`. The harness now
-fails on restore SQL errors and manages the CDC process lifetime; rerun it to
-confirm those fixes.
+The Rust implementation provides PostgreSQL snapshot migration, verification,
+and logical change decoding. A full Docker-backed run completed phases T0–T4
+and reported matching counts and fingerprints for 28 tables. CI is configured
+to run workspace checks and the PostgreSQL 16 CDC integration phase. This is
+integration-test evidence, not a guarantee for every workload or deployment.
 
 The verifier checks full-table row counts and MD5 fingerprints. Migration
 checkpoints store batch Merkle roots, but verification does not recompute them
-from the target. T2 checks that a replication slot is active and reports
-retained and unconfirmed WAL before removing its test slot; it does not apply
-changes to a target or validate CDC data correctness.
-Treat these as development checks, not production integrity guarantees. There
-is no published PostgreSQL compatibility matrix.
+from the target. T2 generates live pgbench traffic, consumes logical changes,
+and requires decoded INSERT and UPDATE events from pgbench tables before
+reporting slot/WAL metrics and removing its test slot. It validates source
+changes through decoding; it does not apply changes to a target or verify
+transactional target state.
+
+Crash recovery, resumability, and durable checkpoint policy are owned by the
+integrating database tool. This library does not promise atomic resume after
+process, disk, memory, or network failures. Integrators must provide and test
+those guarantees around their use of the migration and CDC APIs.
+
+## Supported environment
+
+| Component | Supported / verified |
+| --- | --- |
+| PostgreSQL | 16 for source and target; the Docker integration suite uses PostgreSQL 16 |
+| Host platform | Linux x86_64 for the maintained CI integration run |
+| Rust toolchain | Stable Rust; no minimum supported Rust version is declared yet |
+| PostgreSQL 15/17 and macOS/Windows | Not currently claimed; Compose definitions or successful local builds alone do not establish support |
+
+Logical CDC requires PostgreSQL logical WAL and a role with the permissions
+needed to create/use a publication and replication slot. Managed PostgreSQL
+providers must be checked individually for those capabilities and their WAL
+retention limits.
 
 ## Build and test
 
@@ -41,7 +57,8 @@ make verify SOURCE_DSN='postgres://user:pass@localhost:5432/source_db' \
 
 `make verify-rust` is an alias in the Rust directory. The repository root has
 the Docker-backed integration targets (`make test-all` and `make test-t0` …
-`make test-t4`). The CLI prints counts and match indicators for each source
+`make test-t4`). CI runs formatting, workspace tests, and `make test-t2` against
+PostgreSQL 16. The CLI prints counts and match indicators for each source
 table, then exits nonzero for mismatches, query errors, or an empty source
 schema.
 
