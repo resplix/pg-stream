@@ -66,7 +66,7 @@ pg-stream/
     ├── coordinator/        # Standalone coordinator binary
     └── worker/             # Standalone worker binary
 ```
-
+```text
 *(Note: The Go prototype files described below are located on the `go-prototype` git branch).*
 
 ## Go Prototype Shape (`go-prototype` branch)
