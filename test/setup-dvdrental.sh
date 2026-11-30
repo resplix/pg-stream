@@ -121,6 +121,7 @@ docker exec -e PGPASSWORD="$SOURCE_PASS" pg-source pg_dump \
   -U "$SOURCE_USER" \
   -d "$SOURCE_DB" \
   --schema-only \
+  --no-publications \
   --no-owner \
   --no-acl | \
 PGPASSWORD="$SOURCE_PASS" psql \
