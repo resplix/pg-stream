@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 
-> Verifiable Change Data Capture for PostgreSQL — CTID-sharded snapshots,
+> Verifiable Change Data Capture for PostgreSQL: CTID-sharded snapshots,
 > per-shard crash-resumable checkpoints, physical WAL capture, and cryptographic BLAKE3 Merkle
 > integrity proofs. Written in Rust.
 
@@ -300,11 +300,6 @@ pg-stream/
 - **Checkpointing** — atomic write model, failure recovery walkthrough
 - **Merkle Verification** — tree construction, BatchHasher, planned target-side verification
 
----
-
-## License
-
-Apache 2.0
 
 ## Physical WAL recovery tests
 
@@ -336,3 +331,9 @@ cargo build --locked --manifest-path ../../fault-harness/Cargo.toml --example tc
 python3 test/test-physical-resume.py rust/target/debug/pg-stream \
   ../../fault-harness/target/debug/examples/tcp_proxy
 ```
+
+---
+
+## License
+
+Apache 2.0
