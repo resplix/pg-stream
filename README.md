@@ -6,7 +6,7 @@
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 
 > Verifiable Change Data Capture for PostgreSQL — CTID-sharded snapshots,
-> per-shard crash-resumable checkpoints, WAL logical replication, and cryptographic BLAKE3 Merkle
+> per-shard crash-resumable checkpoints, physical WAL capture, and cryptographic BLAKE3 Merkle
 > integrity proofs. Written in Rust.
 
 
@@ -26,7 +26,7 @@ The core idea is simple: PostgreSQL already gives us MVCC snapshots, CTIDs, page
 This repository is developed in two phases across git branches:
 
 * `go-prototype` branch: Houses the original Go Phase 1 working prototype, orchestration layer, and verification tests.
-* `main` branch: Houses the active Rust implementation (`rust/`), focused on CTID-sharded copying, checkpoints, Merkle hashing, and WAL streaming. Production readiness is not yet established.
+* `main` branch: Houses the active Rust implementation (`rust/`), focused on CTID-sharded copying, checkpoints, Merkle hashing, and physical WAL capture. Production readiness is not yet established.
 
 ## Why It Exists
 
@@ -133,7 +133,7 @@ git checkout go-prototype
   - `shard`: Block-range partitioning and per-shard atomic JSON checkpoints.
   - `snapshot`: MVCC snapshot export and synchronization.
   - `migrate`: High-throughput parallel row copy and streaming Merkle tree batch hashing.
-  - `wal`: Logical replication decoder built on PostgreSQL's wire protocol (`pgoutput` via `pgwire-replication`), supporting `proto_version` negotiation, keepalives, and standby feedback.
+  - `wal`: Physical replication receiver that persists contiguous PostgreSQL WAL bytes in a local journal.
   - `pg`: Connection helpers and system catalog inspection.
 * **`pg-stream-cli`**: Unified CLI application with commands for `migrate`, `verify`, and `wal-stream`.
 * **`pg-stream-coordinator`**: Plans snapshots, slices tables into CTID partitions, and assigns shard ranges to workers.
@@ -182,10 +182,17 @@ make verify-rust
 make sql-verify-all
 ```
 
-### 4. Stream WAL Changes (Logical Replication)
+### 4. Capture physical WAL
 
-```bash
-make wal-stream-rust
+Create a physical slot with WAL reserved on the source, and use the LSN it returns
+to start the capture. Supply the connection and authentication for your source
+through `SOURCE_DSN` and the usual PostgreSQL connection settings.
+
+```sh
+psql "$SOURCE_DSN" -c "SELECT * FROM pg_create_physical_replication_slot('pg_stream_physical', true);"
+make wal-stream-rust WAL_START_LSN=0/1234568 # replace with the returned LSN
+# Restart using the same slot and state directory.
+make wal-stream-rust WAL_RESUME=1
 ```
 
 ### 5. Cleanup
@@ -231,13 +238,6 @@ NOTICE:  rental               : 16044 rows
 NOTICE:  staff                : 2 rows
 NOTICE:  payment              : 14596 rows
 NOTICE:  film                 : 1000 rows
-```
-
-**WAL Streaming:**
-```text
-03:35:32.907287 wal: created replication slot "pg_stream_slot"
-03:35:32.907475 wal-stream: streaming from slot "pg_stream_slot" (publication "dvdrental_pub")
-03:35:32.908294 wal: replication started from LSN 0/0 (proto_version 1)
 ```
 
 ---
@@ -303,3 +303,34 @@ pg-stream/
 ## License
 
 Apache 2.0
+
+## Physical WAL recovery tests
+
+The CLI's `wal-stream` command captures raw PostgreSQL WAL from a precreated
+physical replication slot into a local `wal-rs` journal. Use `--start-lsn`
+for a new journal and `--resume` with the same source, slot, and
+`--state-dir` for a restart. Use `--until-lsn` for a bounded capture.
+Resume validates the source system identifier and timeline before streaming,
+and feedback advances only when the corresponding contiguous bytes are durable.
+
+The capture format is a local journal. Standby restore, timeline transitions,
+and automatic reconnection remain future work.
+
+Run the chaos campaign on Linux with PostgreSQL tools on `PATH`:
+
+```sh
+cargo build --locked --manifest-path rust/Cargo.toml -p pg-stream-cli --features physical-chaos
+python3 test/test-physical-resume.py rust/target/debug/pg-stream
+```
+
+The test disconnects the receiver from disposable PostgreSQL and kills it at
+two barriers, one before journal sync and one after sync but before feedback.
+It compares the recovered bytes to the original WAL across a segment boundary.
+The test-only feature enables those barriers. To inject the initial disconnect
+through the fault harness TCP proxy, pass a second binary path:
+
+```sh
+cargo build --locked --manifest-path ../../fault-harness/Cargo.toml --example tcp_proxy
+python3 test/test-physical-resume.py rust/target/debug/pg-stream \
+  ../../fault-harness/target/debug/examples/tcp_proxy
+```

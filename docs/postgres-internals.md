@@ -197,7 +197,7 @@ LSNs are used to:
 ### WAL Levels
 
 ```sql
-ALTER SYSTEM SET wal_level = 'logical';  -- required for pg-stream
+ALTER SYSTEM SET wal_level = 'replica';  -- sufficient for pg-stream physical capture
 -- Options: minimal < replica < logical
 ```
 
@@ -217,7 +217,7 @@ Output Plugin (pgoutput)
 Replication Slot
      │  ← holds LSN progress; WAL is retained until client ACKs
      ▼
-Subscriber / pg-stream wal decoder
+Logical subscriber
      │
      ▼
 Decoded Changes (BEGIN, INSERT, UPDATE, DELETE, COMMIT)

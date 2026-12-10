@@ -1,28 +1,22 @@
 # pg-stream (Rust)
 
-PostgreSQL snapshot copy and logical WAL streaming experiments, with CTID-based
+PostgreSQL snapshot copy and physical WAL capture, with CTID-based
 work partitioning and checkpoint/Merkle hashing prototypes.
 
 ## Status
 
 The Rust implementation provides PostgreSQL snapshot migration, verification,
-and logical change decoding. A full Docker-backed run completed phases T0–T4
-and reported matching counts and fingerprints for 28 tables. CI is configured
-to run workspace checks and the PostgreSQL 16 CDC integration phase. This is
-integration-test evidence, not a guarantee for every workload or deployment.
+and physical WAL capture. CI runs workspace tests, the PostgreSQL 16 pgbench
+physical capture integration, and a disposable PostgreSQL chaos campaign.
 
 The verifier checks full-table row counts and MD5 fingerprints. Migration
 checkpoints store batch Merkle roots, but verification does not recompute them
-from the target. T2 generates live pgbench traffic, consumes logical changes,
-and requires decoded INSERT and UPDATE events from pgbench tables before
-reporting slot/WAL metrics and removing its test slot. It validates source
-changes through decoding; it does not apply changes to a target or verify
-transactional target state.
+from the target. T2 generates pgbench traffic and checks that the CLI durably
+captures raw WAL through the workload's ending LSN. The separate chaos campaign
+verifies byte-for-byte recovery across a PostgreSQL segment boundary.
 
-Crash recovery, resumability, and durable checkpoint policy are owned by the
-integrating database tool. This library does not promise atomic resume after
-process, disk, memory, or network failures. Integrators must provide and test
-those guarantees around their use of the migration and CDC APIs.
+See the [physical WAL recovery tests](../README.md#physical-wal-recovery-tests)
+for capture and resume behavior.
 
 ## Supported environment
 
@@ -33,10 +27,8 @@ those guarantees around their use of the migration and CDC APIs.
 | Rust toolchain | Stable Rust; no minimum supported Rust version is declared yet |
 | PostgreSQL 15/17 and macOS/Windows | Not currently claimed; Compose definitions or successful local builds alone do not establish support |
 
-Logical CDC requires PostgreSQL logical WAL and a role with the permissions
-needed to create/use a publication and replication slot. Managed PostgreSQL
-providers must be checked individually for those capabilities and their WAL
-retention limits.
+Physical capture requires WAL senders and a role that can use a physical
+replication slot. Verify slot access and retention limits on the source.
 
 ## Build and test
 
@@ -65,7 +57,7 @@ schema.
 ## Current components
 
 - `core`: snapshot helpers, CTID range planning, parallel copy/checkpoint code,
-  verifier, and logical WAL decoder.
+  verifier, and physical WAL receiver.
 - `cmd/cli`: `migrate`, `verify`, and `wal-stream` commands.
 - `coordinator` and `worker`: early local prototypes, not a distributed
   scheduler/worker service.
@@ -97,11 +89,8 @@ as globally interchangeable offsets.
 CTID is a PostgreSQL system column; providers do not need to supply custom CTID
 metadata. WAL access is a separate capability. Managed services commonly
 require provider-specific configuration, roles, endpoint/proxy setup, and
-limits for logical replication slots, WAL senders, or supported plugins. Add
-provider adapters for capability detection and setup, while keeping the actual
-`pgoutput`/logical replication protocol handling in the core where possible.
-Do not assume physical WAL access or superuser privileges from a managed
-endpoint. Verify each provider and version before claiming support.
+limits for physical replication slots and WAL senders. Verify physical WAL
+access on each provider and version before claiming support.
 
 ## Merkle proof extraction
 
