@@ -58,6 +58,19 @@ enum Commands {
         #[arg(long)]
         until_lsn: Option<String>,
     },
+    /// Export complete captured PostgreSQL WAL segments for archive recovery.
+    WalExport {
+        #[arg(long, help = "Existing physical capture journal")]
+        state_dir: std::path::PathBuf,
+        #[arg(long, help = "New directory for exported segments")]
+        output_dir: std::path::PathBuf,
+        #[arg(long, help = "Source PostgreSQL WAL segment size in bytes")]
+        segment_size: u64,
+        #[arg(long, help = "First segment boundary to export")]
+        start_lsn: String,
+        #[arg(long, help = "Exclusive segment boundary to stop exporting")]
+        until_lsn: String,
+    },
     /// Compare row counts and checksums between source and target
     Verify {
         #[arg(long, help = "source PostgreSQL DSN (required)")]
@@ -149,6 +162,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )
             .await?;
             println!("durable_lsn={durable}");
+        }
+        Commands::WalExport {
+            state_dir,
+            output_dir,
+            segment_size,
+            start_lsn,
+            until_lsn,
+        } => {
+            let count = pg_stream_core::wal::capture::export_physical_wal(
+                &state_dir,
+                &output_dir,
+                segment_size,
+                pg_walstream::types::parse_lsn(&start_lsn)?,
+                pg_walstream::types::parse_lsn(&until_lsn)?,
+            )?;
+            println!("segments_exported={count}");
         }
         Commands::Verify {
             source,
