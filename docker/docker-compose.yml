@@ -7,7 +7,7 @@ services:
     environment:
       POSTGRES_PASSWORD: test
       POSTGRES_DB: dvdrental
-      # Enable logical replication
+      # Enable WAL senders for physical replication
       POSTGRES_INITDB_ARGS: "--data-checksums"
     ports:
       - "5432:5432"
@@ -15,7 +15,7 @@ services:
       - pg-source-data:/var/lib/postgresql/data
     command: >
       postgres
-      -c wal_level=logical
+      -c wal_level=replica
       -c max_replication_slots=10
       -c max_slot_wal_keep_size=10GB
       -c max_wal_size=4GB
@@ -41,7 +41,7 @@ services:
       - pg-target-data:/var/lib/postgresql/data
     command: >
       postgres
-      -c wal_level=logical
+      -c wal_level=replica
       -c max_replication_slots=10
       -c max_slot_wal_keep_size=10GB
       -c max_wal_size=4GB
@@ -66,7 +66,7 @@ services:
       - pg-source-15-data:/var/lib/postgresql/data
     command: >
       postgres
-      -c wal_level=logical
+      -c wal_level=replica
       -c max_replication_slots=10
       -c max_slot_wal_keep_size=10GB
     healthcheck:
@@ -88,7 +88,7 @@ services:
       - pg-source-17-data:/var/lib/postgresql/data
     command: >
       postgres
-      -c wal_level=logical
+      -c wal_level=replica
       -c max_replication_slots=10
       -c max_slot_wal_keep_size=10GB
     healthcheck:
