@@ -313,6 +313,26 @@ cannot continue using the previous process's PostgreSQL snapshot. Retain the
 target tables and receipts while a migration can still resume. The receipt
 prevents a committed batch from being applied twice.
 
+## Run a coordinated backup job
+
+`backup-job` starts the physical WAL receiver before acquiring the base backup.
+Keep a dedicated physical replication slot and supply a segment-aligned
+`--start-lsn` whose segment the slot retains, plus the source WAL segment size
+in bytes. Use the same settings and output directory to restart a failed job.
+
+```sh
+pg-stream backup-job --host db.example.com --user backup --slot backup_job \
+  --start-lsn 0/02000000 --segment-size 16777216 --output-dir ./backups/backup-001
+```
+
+The output directory holds the completed backup in `base/`, the capture journal
+in `wal/`, and full PostgreSQL WAL segments in `archive/`. The job publishes
+`ready.json` only after the archive covers the backup manifest's entire
+required WAL range. It reuses a completed base backup after interruption and
+restarts an incomplete acquisition. WAL capture resumes from the last durable
+source position. The job supports a single timeline and may wait for the last
+required segment to finish. [PostgreSQL backup manifest WAL ranges](https://www.postgresql.org/docs/18/backup-manifest-wal-ranges.html)
+
 ## Physical WAL recovery tests
 
 The CLI's `wal-stream` command captures raw PostgreSQL WAL from a precreated
