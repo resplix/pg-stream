@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Run the physical-WAL capture fault campaign against disposable Postgres."""
+
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+
+
+def run(*args, env=None, seconds=20):
+    return subprocess.run(args, check=True, capture_output=True, text=True,
+                          env=env, timeout=seconds).stdout.strip()
+
+
+def wait_for(predicate, label):
+    deadline = time.monotonic() + 10
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for {label}")
+        time.sleep(0.05)
+
+
+def lsn(value):
+    high, low = value.split("/")
+    return (int(high, 16) << 32) | int(low, 16)
+
+
+def format_lsn(value):
+    return f"{value >> 32:X}/{value & 0xFFFFFFFF:X}"
+
+
+def journal(directory):
+    """Read the confirmed prefix of the pinned wal-rs v0.1.0 format."""
+    path = directory / "MANIFEST"
+    if not path.exists():
+        return None, b""
+    manifest = path.read_bytes()
+    magic, version, remaining, _ = struct.unpack("<IIQI", manifest)
+    assert (magic, version) == (0x52534D4E, 1)
+    origin = None
+    payload = bytearray()
+    sequence = 0
+    segment = 0
+    while remaining:
+        with (directory / f"seg-{segment}.wal").open("rb") as stream:
+            while remaining and (header := stream.read(20)):
+                magic, actual, size, _ = struct.unpack("<IQII", header)
+                assert magic == 0x52535032 and actual == sequence
+                assert size + 20 <= remaining
+                data = stream.read(size)
+                assert len(data) == size
+                if sequence == 0:
+                    origin = json.loads(data)
+                else:
+                    assert int.from_bytes(data[:8], "big") == origin["start"] + len(payload)
+                    payload.extend(data[8:])
+                remaining -= size + 20
+                sequence += 1
+        segment += 1
+    return origin, bytes(payload)
+
+
+@contextlib.contextmanager
+def child(*args, **options):
+    process = subprocess.Popen(args, **options)
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate(timeout=5)
+
+
+def read_line(process, label):
+    if not select.select([process.stdout], [], [], 10)[0]:
+        raise AssertionError(f"timed out waiting for {label}")
+    line = process.stdout.readline().strip()
+    if not line:
+        _, error = process.communicate(timeout=5)
+        raise AssertionError(f"{label} exited early: {error}")
+    return line
+
+
+def command(proxy, value):
+    proxy.stdin.write(value + "\n")
+    proxy.stdin.flush()
+    assert read_line(proxy, "proxy") == "applied"
+
+
+def campaign(cli, proxy_bin, work):
+    data = work / "data"
+    state = work / "capture"
+    password = secrets.token_hex(24)
+    password_file = work / "password"
+    password_file.touch(mode=0o600)
+    password_file.write_text(password + "\n")
+    run("initdb", "-D", str(data), "--no-locale", "--wal-segsize=1", "-U", "postgres", "--auth-local=trust",
+        "--auth-host=scram-sha-256", f"--pwfile={password_file}")
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+
+    env = dict(os.environ, PGPASSWORD=password, PGCONNECT_TIMEOUT="3", RUST_LOG="error")
+    def sql(statement):
+        return run("psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
+                   "-p", str(port), "-U", "postgres", "-d", "postgres", "-c", statement, env=env)
+
+    def flushed():
+        return lsn(sql("select pg_current_wal_flush_lsn()"))
+
+    def feedback():
+        return lsn(sql("select restart_lsn from pg_replication_slots where slot_name = 'capture'"))
+
+    def received(process, position):
+        if process.poll() is not None:
+            _, error = process.communicate()
+            raise AssertionError(f"receiver exited early: {error}")
+        acknowledged = feedback()
+        durable = durable_end()
+        if durable is None:
+            return False
+        assert acknowledged <= durable, "source feedback advanced past the durable journal"
+        return acknowledged >= position and durable >= position
+
+    def durable_end():
+        origin, payload = journal(state)
+        return origin["start"] + len(payload) if origin else None
+
+    def slot_inactive():
+        return sql("select not active from pg_replication_slots where slot_name = 'capture'") == "t"
+
+    def compare_source_wal(start, end, recovered):
+        segment_size = int(sql("select pg_size_bytes(current_setting('wal_segment_size'))"))
+        position = start
+        segments = 0
+        while position < end:
+            offset = position % segment_size
+            size = min(end - position, segment_size - offset)
+            # pg_walfile_name at a boundary describes the preceding segment.
+            segment = sql(f"select pg_walfile_name('{format_lsn(position + 1)}')")
+            with (data / "pg_wal" / segment).open("rb") as source:
+                source.seek(offset)
+                assert recovered[position - start:position - start + size] == source.read(size)
+            segments += 1
+            position += size
+        assert segments >= 2, "fixture did not cross a PostgreSQL WAL segment boundary"
+        return segments
+
+    try:
+        run("pg_ctl", "-D", str(data), "-l", str(work / "postgres.log"), "-t", "10",
+            "-o", f"-h 127.0.0.1 -p {port} -k {work}", "start")
+        sql("create table capture_input (id int primary key)")
+        sql("select * from pg_create_physical_replication_slot('capture', true)")
+        start = flushed()
+
+        with contextlib.ExitStack() as stack:
+            proxy = None
+            address = f"127.0.0.1:{port}"
+            if proxy_bin:
+                proxy = stack.enter_context(child(proxy_bin, address, stdin=subprocess.PIPE,
+                                                  stdout=subprocess.PIPE, text=True))
+                address = read_line(proxy, "proxy")
+            host, proxy_port = address.rsplit(":", 1)
+            dsn = f"host={host} port={proxy_port} user=postgres dbname=postgres connect_timeout=3"
+            capture = [cli, "wal-stream", "--source", dsn, "--slot", "capture",
+                       "--state-dir", str(state)]
+            output = dict(env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            with child(*capture, "--start-lsn", format_lsn(start), **output) as receiver:
+                sql("insert into capture_input values (1)")
+                first = flushed()
+                wait_for(lambda: received(receiver, first), "initial durable feedback")
+                if proxy:
+                    command(proxy, "down")
+                else:
+                    assert sql("select pg_terminate_backend(active_pid) from pg_replication_slots "
+                               "where slot_name = 'capture' and active") == "t"
+                _, error = receiver.communicate(timeout=10)
+                assert receiver.returncode != 0, error
+
+            wait_for(slot_inactive, "disconnect to release the physical slot")
+            outage_end = durable_end()
+            sql("select pg_switch_wal()")
+            sql("insert into capture_input values (2)")
+            middle = flushed()
+            assert outage_end < middle and durable_end() == outage_end
+            if proxy:
+                command(proxy, "up")
+
+            for event_id, phase in enumerate(("before_sync", "before_feedback"), start=3):
+                durable_before = durable_end()
+                sql(f"insert into capture_input values ({event_id})")
+                options = dict(output, env=dict(env, PG_STREAM_CHAOS_BARRIER=phase),
+                               stdin=subprocess.PIPE)
+                with child(*capture, "--resume", **options) as receiver:
+                    assert read_line(receiver, phase) == f"barrier={phase}"
+                    durable = durable_end()
+                    if phase == "before_sync":
+                        assert durable == durable_before
+                    else:
+                        assert durable > durable_before
+                    assert feedback() <= durable_before, "receiver acknowledged a blocked frame"
+                    receiver.kill()
+                    receiver.communicate(timeout=5)
+                    assert receiver.returncode == -signal.SIGKILL
+                wait_for(slot_inactive, "crashed receiver to release the physical slot")
+
+            sql("insert into capture_input values (5)")
+            end = flushed()
+            result = run(*capture, "--resume", "--until-lsn", format_lsn(end), env=env)
+            assert result == f"durable_lsn={format_lsn(end)}", result
+            assert feedback() <= end
+
+            origin, recovered = journal(state)
+            assert origin["start"] == start and len(recovered) == end - start
+            segments = compare_source_wal(start, end, recovered)
+            if proxy:
+                proxy.stdin.write("quit\n")
+                proxy.stdin.flush()
+                assert proxy.wait(timeout=5) == 0
+
+        print(f"Verified {end - start} physical WAL bytes across {segments} segments "
+              "after disconnect and both crash barriers")
+    finally:
+        if (data / "postmaster.pid").exists():
+            run("pg_ctl", "-D", str(data), "-m", "immediate", "-t", "10", "stop")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pg_stream", type=lambda path: str(Path(path).resolve()))
+    parser.add_argument("tcp_proxy", nargs="?", type=lambda path: str(Path(path).resolve()))
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="pg-stream-chaos-") as work:
+        campaign(args.pg_stream, args.tcp_proxy, Path(work))
