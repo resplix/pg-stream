@@ -7,6 +7,9 @@ edition = "2024"
 name = "pg-stream"
 path = "src/main.rs"
 
+[features]
+physical-chaos = ["pg-stream-core/physical-chaos"]
+
 [dependencies]
 pg-stream-core = { path = "../../core" }
 tokio = { workspace = true }
@@ -14,3 +17,4 @@ clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 futures = { workspace = true }
+pg_walstream = { workspace = true }
