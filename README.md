@@ -186,7 +186,9 @@ make sql-verify-all
 
 Create a physical slot with WAL reserved on the source, and use the LSN it returns
 to start the capture. Supply the connection and authentication for your source
-through `SOURCE_DSN` and the usual PostgreSQL connection settings.
+through `SOURCE_DSN` and the usual PostgreSQL connection settings. The source must
+allow your replication role to connect to the `replication` entry in
+`pg_hba.conf`. The Compose source initializes that rule on new volumes.
 
 ```sh
 psql "$SOURCE_DSN" -c "SELECT * FROM pg_create_physical_replication_slot('pg_stream_physical', true);"
