@@ -137,7 +137,7 @@ fn repository_path(path: &str) -> PathBuf {
 }
 
 fn pg_stream_binary() -> PathBuf {
-    if let Some(path) = std::env::var_os("PG_STREAM_BIN") {
+    if let Some(path) = std::env::var_os("PG_STREAM_BIN").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
     }
 

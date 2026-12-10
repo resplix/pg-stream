@@ -349,12 +349,13 @@ Set `MIGRATION_ID` in Make to pass an explicit `--migration-id`. Reuse the same
 settings and ID or checkpoint directory on restart. Without DSN overrides,
 Make uses the local Compose `dvdrental` databases for migration and verification.
 
-### Stream a base backup
+## Stream a base backup
 
 `backup-stream` uses `pg_basebackup` from `PATH` and writes `base.tar` and its
 backup manifest into a new directory. Provide a replication role and use
-libpq authentication settings such as `PGPASSFILE`. For recovery, retain the
-required WAL separately or use the coordinated backup job below.
+libpq authentication settings such as `PGPASSFILE`. Create the parent of
+the output directory first. Retain the required WAL separately for recovery,
+or use the coordinated backup job below.
 
 ```sh
 pg-stream backup-stream --host db.example.com --port 5432 --user backup \
@@ -366,7 +367,7 @@ make backup-stream BACKUP_HOST=db.example.com BACKUP_PORT=5432 \
 If acquisition is interrupted, rerun the backup from the beginning. Add
 `--fast-checkpoint` or `BACKUP_FAST_CHECKPOINT=1` to request a fast checkpoint.
 
-### Transfer a completed backup archive
+## Transfer a completed backup archive
 
 The experimental `backup-transfer` command journals the bytes of an immutable
 archive. Keep the original file unchanged until the transfer completes. Use
