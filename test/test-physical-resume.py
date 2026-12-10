@@ -96,6 +96,71 @@ def command(proxy, value):
     assert read_line(proxy, "proxy") == "applied"
 
 
+def verify_point_in_time_restore(cli, work, source_data, source_port, env, sql):
+    backup = work / "base-backup"
+    archive = work / "archive"
+    state = work / "pitr-capture"
+    segment_size = int(sql("select pg_size_bytes(current_setting('wal_segment_size'))"))
+
+    sql("create table pitr_marker(id int primary key)")
+    sql("insert into pitr_marker values (1)")
+    reserved = lsn(sql("select lsn from pg_create_physical_replication_slot('pitr_capture', true)"))
+    start = reserved - reserved % segment_size
+    run("pg_basebackup", "-h", "127.0.0.1", "-p", str(source_port), "-U", "postgres",
+        "-D", str(backup), "--wal-method=none", "--checkpoint=fast", env=env)
+    assert not any(len(path.name) == 24 and path.is_file() for path in (backup / "pg_wal").iterdir())
+
+    sql("insert into pitr_marker values (2)")
+    target = sql("select pg_create_restore_point('pg_stream_pitr')")
+    sql("insert into pitr_marker values (3)")
+    after = lsn(sql("select pg_current_wal_flush_lsn()"))
+    assert lsn(target) < after
+    end = (after // segment_size + 1) * segment_size
+    sql("select pg_switch_wal()")
+    sql("insert into pitr_marker values (4)")
+    assert lsn(sql("select pg_current_wal_flush_lsn()")) >= end
+
+    dsn = f"host=127.0.0.1 port={source_port} user=postgres dbname=postgres connect_timeout=3"
+    capture = run(cli, "wal-stream", "--source", dsn, "--slot", "pitr_capture",
+                  "--state-dir", str(state), "--start-lsn", format_lsn(start),
+                  "--until-lsn", format_lsn(end), env=env, seconds=30)
+    assert capture == f"durable_lsn={format_lsn(end)}", capture
+    export = [cli, "wal-export", "--state-dir", str(state), "--output-dir", str(archive),
+              "--segment-size", str(segment_size), "--start-lsn", format_lsn(start)]
+    rejected = subprocess.run([*export, "--until-lsn", format_lsn(end + segment_size)],
+                              env=env, text=True, capture_output=True, timeout=15)
+    assert rejected.returncode != 0 and "outside the durable WAL capture" in rejected.stderr
+    assert not archive.exists(), "an incomplete archive was published"
+    result = run(*export, "--until-lsn", format_lsn(end), env=env, seconds=30)
+    assert result == f"segments_exported={(end - start) // segment_size}", result
+    assert len(list(archive.iterdir())) == (end - start) // segment_size
+
+    # The restored server can only obtain segments from the exported archive.
+    run("pg_ctl", "-D", str(source_data), "-m", "fast", "-t", "10", "stop")
+    (backup / "recovery.signal").touch()
+    with (backup / "postgresql.auto.conf").open("a") as config:
+        config.write(f"restore_command = 'cp -- {archive}/%f %p'\n"
+                     f"recovery_target_lsn = '{target}'\n"
+                     "recovery_target_timeline = 'current'\n"
+                     "recovery_target_action = 'pause'\n")
+    restored_log = work / "restore.log"
+    try:
+        run("pg_ctl", "-D", str(backup), "-l", str(restored_log), "-t", "10",
+            "-o", f"-h 127.0.0.1 -p {source_port} -k {work}", "start")
+        wait_for(lambda: sql("select pg_get_wal_replay_pause_state()") == "paused",
+                 "PostgreSQL to pause at the recovery target")
+        assert sql("select string_agg(id::text, ',' order by id) from pitr_marker") == "1,2"
+        assert sql(f"select pg_last_wal_replay_lsn() >= '{target}'::pg_lsn") == "t"
+    except Exception:
+        if restored_log.exists():
+            print(restored_log.read_text())
+        raise
+    finally:
+        if (backup / "postmaster.pid").exists():
+            run("pg_ctl", "-D", str(backup), "-m", "immediate", "-t", "10", "stop")
+    print(f"Restored PostgreSQL to {target} using the exported WAL; later rows are absent")
+
+
 def campaign(cli, proxy_bin, work):
     data = work / "data"
     state = work / "capture"
@@ -230,6 +295,7 @@ def campaign(cli, proxy_bin, work):
 
         print(f"Verified {end - start} physical WAL bytes across {segments} segments "
               "after disconnect and both crash barriers")
+        verify_point_in_time_restore(cli, work, data, port, env, sql)
     finally:
         if (data / "postmaster.pid").exists():
             run("pg_ctl", "-D", str(data), "-m", "immediate", "-t", "10", "stop")
