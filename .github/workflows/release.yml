@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/rust.yml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify crate versions
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+
+          paths = ("core/Cargo.toml", "cmd/cli/Cargo.toml")
+          versions = []
+          for path in paths:
+              with open(path, "rb") as file:
+                  versions.append(tomllib.load(file)["package"]["version"])
+          if len(set(versions)) != 1:
+              raise SystemExit(f"Core and CLI versions differ: {versions}")
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              expected = f"v{versions[0]}"
+              actual = os.environ["GITHUB_REF_NAME"]
+              if actual != expected:
+                  raise SystemExit(f"Tag {actual} must match crate version {expected}")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"CRATE_VERSION={versions[0]}\n")
+          PY
+
+      - name: Package and verify both crates
+        run: cargo package --locked -p pg-stream-core -p pg-stream-cli
+
+      - name: Publish core and CLI to crates.io
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -z "$CARGO_REGISTRY_TOKEN" ]]; then
+            echo "::error::Configure CARGO_REGISTRY_TOKEN for this repository."
+            exit 1
+          fi
+
+          publish() {
+            local crate="$1"
+            local package="target/package/${crate}-${CRATE_VERSION}.crate"
+            local checksum
+            checksum=$(python3 - "$crate" "$CRATE_VERSION" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          crate, version = sys.argv[1:]
+          request = urllib.request.Request(
+              f"https://crates.io/api/v1/crates/{crate}/{version}",
+              headers={"User-Agent": "resplix/pg-stream GitHub release workflow"},
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  print(json.load(response)["version"]["checksum"])
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+          PY
+            )
+
+            if [[ -n "$checksum" ]]; then
+              if ! printf '%s  %s\n' "$checksum" "$package" | sha256sum --check --status; then
+                echo "::error::${crate} ${CRATE_VERSION} is already published with a different checksum."
+                return 1
+              fi
+              echo "${crate} ${CRATE_VERSION} is already published with the expected checksum."
+              return
+            fi
+
+            cargo publish --locked -p "$crate"
+          }
+
+          publish pg-stream-core
+          publish pg-stream-cli
+
+      - name: Create GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "GitHub release $tag already exists."
+            exit 0
+          fi
+
+          options=(--verify-tag --title "pg-stream $tag")
+          if [[ "$tag" == v0.* ]]; then
+            options+=(--prerelease)
+          fi
+
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          notes="Published pg-stream-core and pg-stream-cli $CRATE_VERSION to crates.io. [Release verification]($run_url)."
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" "${options[@]}" --notes "$notes"
