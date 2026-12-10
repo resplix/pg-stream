@@ -32,6 +32,30 @@ pub async fn capture_physical_wal(
     start: Option<u64>,
     until: Option<u64>,
 ) -> Result<Lsn> {
+    capture(source, slot, state_dir, start, until, None).await
+}
+
+#[derive(Clone)]
+pub(super) struct CaptureProgress {
+    pub system_id: String,
+    pub timeline: u32,
+    pub durable_end: u64,
+}
+
+pub(super) struct CaptureControl {
+    pub progress: tokio::sync::watch::Sender<Option<CaptureProgress>>,
+    pub stop: CancellationToken,
+    pub segment_size: u64,
+}
+
+pub(super) async fn capture(
+    source: &str,
+    slot: &str,
+    state_dir: &Path,
+    start: Option<u64>,
+    until: Option<u64>,
+    control: Option<CaptureControl>,
+) -> Result<Lsn> {
     if slot.is_empty() {
         return Err(invalid("a physical replication slot is required").into());
     }
@@ -60,6 +84,16 @@ pub async fn capture_physical_wal(
             .ok_or_else(|| invalid("missing server LSN"))?,
     )?;
 
+    if let Some(job) = &control {
+        let setting = connection.exec_async("SHOW wal_segment_size").await?;
+        let configured = setting
+            .get_value(0, 0)
+            .ok_or_else(|| invalid("missing source WAL segment size"))?;
+        if parse_segment_size(&configured)? != job.segment_size {
+            return Err(invalid("requested segment size differs from the WAL source").into());
+        }
+    }
+
     let mut journal = Writer::open(state_dir)?;
     let previous = recover_head(
         &mut journal,
@@ -80,7 +114,7 @@ pub async fn capture_physical_wal(
             validate_limits(start, server_end, until)?;
             let origin = Origin {
                 format: FORMAT.into(),
-                system_id,
+                system_id: system_id.clone(),
                 timeline,
                 slot: slot.into(),
                 start,
@@ -95,9 +129,24 @@ pub async fn capture_physical_wal(
     }
 
     connection.start_physical_replication(Some(slot), next, Some(timeline))?;
-    let cancel = CancellationToken::new();
+    let cancel = control
+        .as_ref()
+        .map(|job| job.stop.clone())
+        .unwrap_or_default();
+    let mut progress = CaptureProgress {
+        system_id,
+        timeline,
+        durable_end: next,
+    };
+    if let Some(job) = &control {
+        job.progress.send_replace(Some(progress.clone()));
+    }
     loop {
-        let message = connection.get_copy_data_async(&cancel).await?;
+        let message = match connection.get_copy_data_async(&cancel).await {
+            Ok(message) => message,
+            Err(_) if cancel.is_cancelled() => return Ok(Lsn::from(next)),
+            Err(error) => return Err(error.into()),
+        };
         match message.first() {
             Some(b'w') if message.len() >= 25 => {
                 let offset = read_u64(&message[1..9])?;
@@ -111,6 +160,10 @@ pub async fn capture_physical_wal(
                 connection
                     .send_standby_status_update(next, next, 0, false)
                     .await?;
+                if let Some(job) = &control {
+                    progress.durable_end = next;
+                    job.progress.send_replace(Some(progress.clone()));
+                }
                 if until == Some(next) {
                     return Ok(Lsn::from(next));
                 }
@@ -212,7 +265,7 @@ pub fn export_physical_wal(
     Ok((end - start) / segment_size)
 }
 
-fn segment_name(timeline: u32, offset: u64, segment_size: u64) -> String {
+pub(super) fn segment_name(timeline: u32, offset: u64, segment_size: u64) -> String {
     let log_id = offset >> 32;
     let segment_id = (offset & u32::MAX as u64) / segment_size;
     format!("{timeline:08X}{log_id:08X}{segment_id:08X}")
@@ -359,6 +412,23 @@ pub(super) fn sync(journal: &mut Writer) -> Result<()> {
         return Err(io::Error::other(format!("capture sync failed: {committed:?}")).into());
     }
     Ok(())
+}
+
+fn parse_segment_size(value: &str) -> Result<u64> {
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(|| invalid("source WAL segment size has no unit"))?;
+    let (number, unit) = value.split_at(split);
+    let factor = match unit.trim() {
+        "kB" => 1 << 10,
+        "MB" => 1 << 20,
+        "GB" => 1 << 30,
+        _ => return Err(invalid("source WAL segment size has an unsupported unit").into()),
+    };
+    number
+        .parse::<u64>()?
+        .checked_mul(factor)
+        .ok_or_else(|| invalid("source WAL segment size overflows").into())
 }
 
 fn validate_limits(start: u64, server_end: u64, until: Option<u64>) -> Result<()> {

@@ -73,6 +73,28 @@ enum Commands {
         #[arg(long, help = "Exclusive segment boundary to stop exporting")]
         until_lsn: String,
     },
+    /// Acquire a base backup and archive the WAL required to recover it.
+    BackupJob {
+        #[arg(long, default_value = "localhost")]
+        host: String,
+        #[arg(long, default_value_t = 5432)]
+        port: u16,
+        #[arg(long)]
+        user: String,
+        #[arg(long)]
+        slot: String,
+        #[arg(
+            long,
+            help = "Segment-aligned start of WAL retained by the physical slot"
+        )]
+        start_lsn: String,
+        #[arg(long, help = "Source WAL segment size in bytes")]
+        segment_size: u64,
+        #[arg(long)]
+        output_dir: std::path::PathBuf,
+        #[arg(long)]
+        fast_checkpoint: bool,
+    },
     /// Stream a PostgreSQL base backup into a new local archive directory.
     BackupStream {
         #[arg(long, default_value = "localhost")]
@@ -209,6 +231,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 pg_walstream::types::parse_lsn(&until_lsn)?,
             )?;
             println!("segments_exported={count}");
+        }
+        Commands::BackupJob {
+            host,
+            port,
+            user,
+            slot,
+            start_lsn,
+            segment_size,
+            output_dir,
+            fast_checkpoint,
+        } => {
+            let job = pg_stream_core::wal::job::BackupJob {
+                host,
+                port,
+                user,
+                slot,
+                start_lsn: pg_walstream::types::parse_lsn(&start_lsn)?,
+                segment_size,
+            };
+            let ready = job.run(&output_dir, fast_checkpoint).await?;
+            println!("{ready}");
         }
         Commands::BackupStream {
             host,

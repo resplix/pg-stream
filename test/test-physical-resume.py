@@ -254,6 +254,87 @@ def wait_for_barrier(worker, phase):
     raise AssertionError(f"timed out waiting for {phase}: {buffered!r}")
 
 
+def verify_coordinated_backup(cli, work, port, env, sql):
+    directory = work / "backup-job"
+    slot = "coordinated_backup"
+    segment_size = int(sql("select pg_size_bytes(current_setting('wal_segment_size'))"))
+    reserved = lsn(sql(f"select lsn from pg_create_physical_replication_slot('{slot}', true)"))
+    start = reserved - reserved % segment_size
+    args = [cli, "backup-job", "--host", "127.0.0.1", "--port", str(port), "--user", "postgres",
+            "--slot", slot, "--start-lsn", format_lsn(start), "--segment-size", str(segment_size),
+            "--output-dir", str(directory), "--fast-checkpoint"]
+    phase = "backup_job_before_ready"
+    options = dict(env=dict(env, PG_STREAM_CHAOS_BARRIER=phase), stdin=subprocess.PIPE,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    with child(*args, **options) as worker:
+        wait_for_barrier(worker, phase)
+        assert not (directory / "ready.json").exists()
+        manifest_path = directory / "base" / "backup_manifest"
+        manifest_bytes = manifest_path.read_bytes()
+        backup_inode = (directory / "base" / "base.tar").stat().st_ino
+        assert journal(directory / "wal")[0]["start"] == start
+        active = sql(f"select active from pg_replication_slots where slot_name='{slot}'")
+        assert active == "t", "WAL capture was not running alongside the backup"
+        worker.kill()
+        worker.communicate(timeout=5)
+        assert worker.returncode == -signal.SIGKILL
+
+    wait_for(lambda: sql(f"select not active from pg_replication_slots where slot_name='{slot}'") == "t",
+             "backup WAL slot to be released")
+    # Ensure the completed segment is visible to the source walsender.
+    sql("select pg_switch_wal()")
+    result = run(*args, env=env, seconds=40)
+    assert result.startswith("ready_lsn="), result
+    assert run(*args, env=env, seconds=15) == result
+    assert (directory / "base" / "base.tar").stat().st_ino == backup_inode
+    assert manifest_path.read_bytes() == manifest_bytes
+    ready = json.loads((directory / "ready.json").read_bytes())
+    required = json.loads(manifest_bytes)["WAL-Ranges"][0]
+    assert ready["required_start"] == lsn(required["Start-LSN"])
+    assert ready["required_end"] == lsn(required["End-LSN"])
+    assert ready["archive_start"] <= ready["required_start"] < ready["required_end"] <= ready["archive_end"]
+    count = (ready["archive_end"] - ready["archive_start"]) // segment_size
+    assert count > 0 and len(list((directory / "archive").iterdir())) == count
+
+    # Verify the copied data and the required archived WAL using PostgreSQL tooling.
+    extracted = work / "coordinated-verify"
+    extracted.mkdir(mode=0o700)
+    run("tar", "-xf", str(directory / "base" / "base.tar"), "-C", str(extracted), seconds=30)
+    shutil.copyfile(manifest_path, extracted / "backup_manifest")
+    run("pg_verifybackup", "--no-parse-wal", str(extracted), seconds=30)
+    restored_port = None
+    with socket.socket() as bind:
+        bind.bind(("127.0.0.1", 0))
+        restored_port = bind.getsockname()[1]
+    (extracted / "recovery.signal").touch()
+    archive = directory / "archive"
+    with (extracted / "postgresql.auto.conf").open("a") as config:
+        config.write(f"restore_command = 'cp -- {archive}/%f %p'\n"
+                     "recovery_target = 'immediate'\n"
+                     "recovery_target_timeline = 'current'\n"
+                     "recovery_target_action = 'pause'\n")
+    log = work / "coordinated-restore.log"
+    def restored_sql(query):
+        return run("psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
+                   "-p", str(restored_port), "-U", "postgres", "-d", "postgres", "-c",
+                   query, env=env)
+    try:
+        run("pg_ctl", "-D", str(extracted), "-l", str(log), "-t", "10", "-o",
+            f"-h 127.0.0.1 -p {restored_port} -k {work}", "start")
+        wait_for(lambda: restored_sql("select pg_get_wal_replay_pause_state()") == "paused",
+                 "coordinated backup recovery to pause")
+        assert restored_sql("select count(*) from migration_fixture.source_rows") == "360"
+    except Exception:
+        if log.exists():
+            print(log.read_text())
+        raise
+    finally:
+        if (extracted / "postmaster.pid").exists():
+            run("pg_ctl", "-D", str(extracted), "-m", "immediate", "-t", "10", "stop")
+    print("Restored the coordinated backup after restarting its WAL capture without recopying the base")
+
+
+
 def verify_point_in_time_restore(cli, work, source_data, source_port, env, sql):
     archive = work / "archive"
     state = work / "pitr-capture"
@@ -453,6 +534,7 @@ def campaign(cli, proxy_bin, work):
         print(f"Verified {end - start} physical WAL bytes across {segments} segments "
               "after disconnect and both crash barriers")
         verify_transactional_migration(cli, work, port, env, sql)
+        verify_coordinated_backup(cli, work, port, env, sql)
         verify_point_in_time_restore(cli, work, data, port, env, sql)
     finally:
         if (data / "postmaster.pid").exists():
