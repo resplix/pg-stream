@@ -3,11 +3,13 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -38,16 +40,14 @@ def format_lsn(value):
     return f"{value >> 32:X}/{value & 0xFFFFFFFF:X}"
 
 
-def journal(directory):
+def wal_frames(directory):
     """Read the confirmed prefix of the pinned wal-rs v0.1.0 format."""
     path = directory / "MANIFEST"
     if not path.exists():
-        return None, b""
+        return
     manifest = path.read_bytes()
     magic, version, remaining, _ = struct.unpack("<IIQI", manifest)
     assert (magic, version) == (0x52534D4E, 1)
-    origin = None
-    payload = bytearray()
     sequence = 0
     segment = 0
     while remaining:
@@ -58,14 +58,22 @@ def journal(directory):
                 assert size + 20 <= remaining
                 data = stream.read(size)
                 assert len(data) == size
-                if sequence == 0:
-                    origin = json.loads(data)
-                else:
-                    assert int.from_bytes(data[:8], "big") == origin["start"] + len(payload)
-                    payload.extend(data[8:])
                 remaining -= size + 20
                 sequence += 1
+                yield data
         segment += 1
+
+
+def journal(directory):
+    frames = wal_frames(directory)
+    first = next(frames, None)
+    if first is None:
+        return None, b""
+    origin = json.loads(first)
+    payload = bytearray()
+    for data in frames:
+        assert int.from_bytes(data[:8], "big") == origin["start"] + len(payload)
+        payload.extend(data[8:])
     return origin, bytes(payload)
 
 
@@ -94,6 +102,53 @@ def command(proxy, value):
     proxy.stdin.write(value + "\n")
     proxy.stdin.flush()
     assert read_line(proxy, "proxy") == "applied"
+
+
+def transfer_base_backup(cli, work, backup, env):
+    source = work / "base-backup.tar"
+    state = work / "backup-transfer"
+    output = work / "transferred.tar"
+    run("tar", "-cf", str(source), "-C", str(backup), ".", seconds=30)
+    args = [cli, "backup-transfer", "--source", str(source), "--state-dir", str(state),
+            "--output", str(output)]
+    chunk_size = 1024 * 1024
+
+    for phase in ("backup_before_sync", "backup_after_sync"):
+        resume = ["--resume"] if phase == "backup_after_sync" else []
+        options = dict(env=dict(env, PG_STREAM_CHAOS_BARRIER=phase), stdin=subprocess.PIPE,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with child(*args, *resume, **options) as worker:
+            assert read_line(worker, phase) == f"barrier={phase}"
+            records = list(wal_frames(state))
+            lengths = [len(chunk) for chunk in records[1:]]
+            assert lengths == ([] if phase == "backup_before_sync" else [chunk_size, chunk_size])
+            assert not output.exists(), "a partial backup was published"
+            worker.kill()
+            worker.communicate(timeout=5)
+            assert worker.returncode == -signal.SIGKILL
+
+    different = work / "different.tar"
+    shutil.copyfile(source, different)
+    with different.open("r+b") as changed:
+        byte = changed.read(1)
+        changed.seek(0)
+        changed.write(bytes([byte[0] ^ 1]))
+    wrong_args = [cli, "backup-transfer", "--source", str(different), "--state-dir", str(state),
+                  "--output", str(output), "--resume"]
+    rejected = subprocess.run(wrong_args, capture_output=True, text=True, env=env, timeout=30)
+    assert rejected.returncode != 0 and "source does not match the journal" in rejected.stderr
+    assert not output.exists()
+    result = run(*args, "--resume", env=env, seconds=45)
+    assert result == f"backup_bytes={source.stat().st_size}"
+    assert run(*args, "--resume", env=env, seconds=30) == result
+    with source.open("rb") as original, output.open("rb") as transferred:
+        assert hashlib.file_digest(original, "sha256").digest() == hashlib.file_digest(
+            transferred, "sha256").digest()
+    restored = work / "transferred-backup"
+    restored.mkdir(mode=0o700)
+    run("tar", "-xf", str(output), "-C", str(restored), seconds=30)
+    print(f"Resumed base-backup transfer through both crash barriers; {source.stat().st_size} bytes match")
+    return restored
 
 
 def verify_point_in_time_restore(cli, work, source_data, source_port, env, sql):
@@ -134,6 +189,8 @@ def verify_point_in_time_restore(cli, work, source_data, source_port, env, sql):
     result = run(*export, "--until-lsn", format_lsn(end), env=env, seconds=30)
     assert result == f"segments_exported={(end - start) // segment_size}", result
     assert len(list(archive.iterdir())) == (end - start) // segment_size
+
+    backup = transfer_base_backup(cli, work, backup, env)
 
     # The restored server can only obtain segments from the exported archive.
     run("pg_ctl", "-D", str(source_data), "-m", "fast", "-t", "10", "stop")
