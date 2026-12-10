@@ -1,4 +1,4 @@
-//! Resumable transfer of an immutable base-backup artifact.
+//! PostgreSQL base-backup acquisition and resumable archive transfer.
 
 use std::{
     fs::File,
@@ -21,6 +21,72 @@ struct Backup {
     format: String,
     bytes: u64,
     blake3: String,
+}
+
+/// Streams a PostgreSQL base backup into a new directory on the receiving host.
+/// Required WAL is captured separately by the physical WAL receiver.
+pub async fn stream_base_backup(
+    host: &str,
+    port: u16,
+    user: &str,
+    output: &Path,
+    fast_checkpoint: bool,
+) -> Result<()> {
+    match output.symlink_metadata() {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "backup output already exists",
+            )
+            .into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = tempfile::Builder::new()
+        .prefix(".pg-stream-base-")
+        .tempdir_in(parent)?;
+    let mut backup = tokio::process::Command::new("pg_basebackup");
+    backup
+        .arg("--host")
+        .arg(host)
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--username")
+        .arg(user)
+        .arg("--pgdata")
+        .arg(stage.path())
+        .args(["--format=tar", "--wal-method=none", "--no-password"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if fast_checkpoint {
+        backup.arg("--checkpoint=fast");
+    }
+    #[cfg(feature = "physical-chaos")]
+    if std::env::var("PG_STREAM_BACKUP_SLOW").as_deref() == Ok("1") {
+        backup.arg("--max-rate=32k");
+    }
+    let status = backup.status().await.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not run pg_basebackup: {error}"),
+        )
+    })?;
+    if !status.success() {
+        return Err(io::Error::other(format!("pg_basebackup exited with {status}")).into());
+    }
+    for name in ["base.tar", "backup_manifest"] {
+        if File::open(stage.path().join(name))?.metadata()?.len() == 0 {
+            return Err(io::Error::other(format!("pg_basebackup produced an empty {name}")).into());
+        }
+    }
+    std::fs::rename(stage.path(), output)?;
+    sync_directory(parent)?;
+    Ok(())
 }
 
 /// Records chunk data in the journal before publishing a complete artifact.

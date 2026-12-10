@@ -105,10 +105,9 @@ def command(proxy, value):
 
 
 def transfer_base_backup(cli, work, backup, env):
-    source = work / "base-backup.tar"
+    source = backup / "base.tar"
     state = work / "backup-transfer"
     output = work / "transferred.tar"
-    run("tar", "-cf", str(source), "-C", str(backup), ".", seconds=30)
     args = [cli, "backup-transfer", "--source", str(source), "--state-dir", str(state),
             "--output", str(output)]
     chunk_size = 1024 * 1024
@@ -147,12 +146,38 @@ def transfer_base_backup(cli, work, backup, env):
     restored = work / "transferred-backup"
     restored.mkdir(mode=0o700)
     run("tar", "-xf", str(output), "-C", str(restored), seconds=30)
+    shutil.copyfile(backup / "backup_manifest", restored / "backup_manifest")
+    run("pg_verifybackup", "--no-parse-wal", str(restored), seconds=30)
+    assert not any(len(path.name) == 24 and path.is_file() for path in (restored / "pg_wal").iterdir())
     print(f"Resumed base-backup transfer through both crash barriers; {source.stat().st_size} bytes match")
     return restored
 
 
+def stream_base_backup(cli, work, source_port, env, sql):
+    target = work / "streamed-backup"
+    args = [cli, "backup-stream", "--host", "127.0.0.1", "--port", str(source_port),
+            "--user", "postgres", "--output-dir", str(target), "--fast-checkpoint"]
+    progress = ("from pg_stat_progress_basebackup b join pg_stat_activity a using (pid) "
+                "where a.application_name = 'pg_stream_backup_chaos' and b.backup_streamed > 0")
+    slow_env = dict(env, PG_STREAM_BACKUP_SLOW="1", PGAPPNAME="pg_stream_backup_chaos")
+    with child(*args, env=slow_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as worker:
+        wait_for(lambda: sql("select exists(select 1 " + progress + ")") == "t",
+                 "PostgreSQL to stream backup bytes")
+        assert not target.exists(), "in-progress backup was published"
+        assert sql("select pg_terminate_backend(b.pid) " + progress) == "t"
+        _, error = worker.communicate(timeout=15)
+        assert worker.returncode != 0 and "pg_basebackup exited" in error, error
+        assert not target.exists(), "interrupted backup was published"
+    assert not list(work.glob(".pg-stream-base-*")), "staging directory was left behind"
+
+    assert run(*args, env=env, seconds=45) == f"backup_dir={target}"
+    assert (target / "backup_manifest").is_file()
+    assert (target / "base.tar").stat().st_size > 0
+    print("Streamed a base backup after interrupting the first attempt; only the completed archive was published")
+    return target
+
+
 def verify_point_in_time_restore(cli, work, source_data, source_port, env, sql):
-    backup = work / "base-backup"
     archive = work / "archive"
     state = work / "pitr-capture"
     segment_size = int(sql("select pg_size_bytes(current_setting('wal_segment_size'))"))
@@ -161,9 +186,7 @@ def verify_point_in_time_restore(cli, work, source_data, source_port, env, sql):
     sql("insert into pitr_marker values (1)")
     reserved = lsn(sql("select lsn from pg_create_physical_replication_slot('pitr_capture', true)"))
     start = reserved - reserved % segment_size
-    run("pg_basebackup", "-h", "127.0.0.1", "-p", str(source_port), "-U", "postgres",
-        "-D", str(backup), "--wal-method=none", "--checkpoint=fast", env=env)
-    assert not any(len(path.name) == 24 and path.is_file() for path in (backup / "pg_wal").iterdir())
+    backup = stream_base_backup(cli, work, source_port, env, sql)
 
     sql("insert into pitr_marker values (2)")
     target = sql("select pg_create_restore_point('pg_stream_pitr')")

@@ -71,6 +71,19 @@ enum Commands {
         #[arg(long, help = "Exclusive segment boundary to stop exporting")]
         until_lsn: String,
     },
+    /// Stream a PostgreSQL base backup into a new local archive directory.
+    BackupStream {
+        #[arg(long, default_value = "localhost")]
+        host: String,
+        #[arg(long, default_value_t = 5432)]
+        port: u16,
+        #[arg(long)]
+        user: String,
+        #[arg(long)]
+        output_dir: std::path::PathBuf,
+        #[arg(long)]
+        fast_checkpoint: bool,
+    },
     /// Transfer an immutable base-backup archive through a resumable journal.
     #[command(hide = true)]
     BackupTransfer {
@@ -190,6 +203,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 pg_walstream::types::parse_lsn(&until_lsn)?,
             )?;
             println!("segments_exported={count}");
+        }
+        Commands::BackupStream {
+            host,
+            port,
+            user,
+            output_dir,
+            fast_checkpoint,
+        } => {
+            pg_stream_core::wal::backup::stream_base_backup(
+                &host,
+                port,
+                &user,
+                &output_dir,
+                fast_checkpoint,
+            )
+            .await?;
+            println!("backup_dir={}", output_dir.display());
         }
         Commands::BackupTransfer {
             source,
