@@ -345,7 +345,7 @@ fn commit(journal: &mut Writer, record: Vec<u8>) -> Result<()> {
     sync(journal)
 }
 
-fn append(journal: &mut Writer, record: Vec<u8>) -> Result<()> {
+pub(super) fn append(journal: &mut Writer, record: Vec<u8>) -> Result<()> {
     let appended = journal.append(record)?;
     if !matches!(appended, AppendOutcome::WrittenNotSynced) {
         return Err(io::Error::other(format!("capture append failed: {appended:?}")).into());
@@ -353,7 +353,7 @@ fn append(journal: &mut Writer, record: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn sync(journal: &mut Writer) -> Result<()> {
+pub(super) fn sync(journal: &mut Writer) -> Result<()> {
     let committed = journal.sync()?;
     if !matches!(committed, AppendOutcome::Durable) {
         return Err(io::Error::other(format!("capture sync failed: {committed:?}")).into());
@@ -386,7 +386,7 @@ fn end_offset(offset: u64, size: usize) -> Result<u64> {
 }
 
 #[cfg(feature = "physical-chaos")]
-fn barrier(phase: &str) -> io::Result<()> {
+pub(super) fn barrier(phase: &str) -> io::Result<()> {
     if std::env::var("PG_STREAM_CHAOS_BARRIER").as_deref() == Ok(phase) {
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "barrier={phase}")?;
