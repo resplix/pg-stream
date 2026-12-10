@@ -2,6 +2,10 @@
 name = "pg-stream-core"
 version = "0.1.0"
 edition = "2024"
+description = "PostgreSQL snapshot migration, verification, and physical WAL recovery primitives"
+license-file = "../../LICENSE"
+repository = "https://github.com/resplix/pg-stream"
+readme = "../../README.md"
 
 [features]
 physical-chaos = []

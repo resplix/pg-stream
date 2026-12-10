@@ -2,6 +2,10 @@
 name = "pg-stream-cli"
 version = "0.1.0"
 edition = "2024"
+description = "PostgreSQL migration, physical backups, and WAL recovery CLI"
+license-file = "../../../LICENSE"
+repository = "https://github.com/resplix/pg-stream"
+readme = "../../../README.md"
 
 [[bin]]
 name = "pg-stream"
@@ -11,7 +15,7 @@ path = "src/main.rs"
 physical-chaos = ["pg-stream-core/physical-chaos"]
 
 [dependencies]
-pg-stream-core = { path = "../../core" }
+pg-stream-core = { path = "../../core", version = "0.1.0" }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
