@@ -12,9 +12,10 @@ use tokio::sync::watch;
 use wal_rs::Writer;
 
 use super::{
-    backup::stream_base_backup,
+    backup::{stream_base_backup, verify_base_backup},
     capture::{
-        CaptureControl, CaptureProgress, append, capture, export_physical_wal, segment_name, sync,
+        CaptureControl, CaptureProgress, append, capture, export_physical_wal, sync,
+        verify_physical_wal_archive,
     },
 };
 
@@ -97,10 +98,16 @@ impl BackupJob {
         let marker = directory.join("ready.json");
         if marker.try_exists()? {
             let ready: ReadyBackup = serde_json::from_reader(fs::File::open(marker)?)?;
-            if !base.join("base.tar").is_file() {
-                return Err(invalid("completed job is missing its base backup").into());
+            verify_base_backup(&base)?;
+            let manifest: Manifest =
+                serde_json::from_reader(fs::File::open(base.join("backup_manifest"))?)?;
+            let expected = self.manifest_range(&manifest)?;
+            if ready != expected {
+                return Err(
+                    invalid("ready record does not match the base backup WAL range").into(),
+                );
             }
-            verify_archive(&archive, &ready, self.segment_size)?;
+            verify_archive(&wal, &archive, &ready, self.segment_size)?;
             return Ok(ready);
         }
 
@@ -136,6 +143,7 @@ impl BackupJob {
                 stream_base_backup(&self.host, self.port, &self.user, &base, fast_checkpoint)
                     .await?;
             }
+            verify_base_backup(&base)?;
             let manifest: Manifest =
                 serde_json::from_reader(fs::File::open(base.join("backup_manifest"))?)?;
             let ready = self.required_range(manifest, &origin)?;
@@ -161,7 +169,7 @@ impl BackupJob {
                 ready.archive_end,
             )?;
         }
-        verify_archive(&archive, &ready, self.segment_size)?;
+        verify_archive(&wal, &archive, &ready, self.segment_size)?;
         let mut staged = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer_pretty(&mut staged, &ready)?;
         staged.write_all(b"\n")?;
@@ -173,16 +181,21 @@ impl BackupJob {
     }
 
     fn required_range(&self, manifest: Manifest, origin: &CaptureProgress) -> Result<ReadyBackup> {
-        let [range] = manifest.wal_ranges.as_slice() else {
-            return Err(invalid("backup must require WAL from exactly one timeline").into());
-        };
-        if range.timeline != origin.timeline
+        let ready = self.manifest_range(&manifest)?;
+        if ready.timeline != origin.timeline
             || manifest
                 .system_id
                 .is_some_and(|id| id.to_string() != origin.system_id)
         {
             return Err(invalid("base backup and WAL source identity differ").into());
         }
+        Ok(ready)
+    }
+
+    fn manifest_range(&self, manifest: &Manifest) -> Result<ReadyBackup> {
+        let [range] = manifest.wal_ranges.as_slice() else {
+            return Err(invalid("backup must require WAL from exactly one timeline").into());
+        };
         let start = parse_lsn(&range.start)?;
         let end = parse_lsn(&range.end)?;
         if start < self.start_lsn || end <= start {
@@ -202,22 +215,15 @@ impl BackupJob {
     }
 }
 
-fn verify_archive(archive: &Path, ready: &ReadyBackup, size: u64) -> Result<()> {
-    if size == 0 || ready.archive_start >= ready.archive_end {
-        return Err(invalid("empty archive range").into());
-    }
-    let mut offset = ready.archive_start;
-    while offset < ready.archive_end {
-        let path = archive.join(segment_name(ready.timeline, offset, size));
-        let segment = path.symlink_metadata()?;
-        if !segment.is_file() || segment.len() != size {
-            return Err(invalid("incomplete WAL archive segment").into());
-        }
-        offset = offset
-            .checked_add(size)
-            .ok_or_else(|| invalid("archive range overflows"))?;
-    }
-    Ok(())
+fn verify_archive(wal: &Path, archive: &Path, ready: &ReadyBackup, size: u64) -> Result<()> {
+    verify_physical_wal_archive(
+        wal,
+        archive,
+        ready.timeline,
+        size,
+        ready.archive_start,
+        ready.archive_end,
+    )
 }
 
 fn conn_value(value: &str) -> String {

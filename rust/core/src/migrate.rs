@@ -2,6 +2,7 @@ use blake3;
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use md5::{Digest as Md5Digest, Md5};
+use std::io::Write;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::pin::pin;
@@ -114,7 +115,8 @@ pub struct ShardResult {
 pub async fn migrate(
     cfg: Config,
 ) -> Result<Vec<ShardResult>, Box<dyn std::error::Error + Send + Sync>> {
-    run(cfg, None).await
+    let migration_id = local_migration_id(&cfg)?;
+    run(cfg, migration_id).await
 }
 
 /// Streams batches to the target and commits an apply receipt with each batch.
@@ -123,12 +125,50 @@ pub async fn migrate_with_receipts(
     cfg: Config,
     migration_id: String,
 ) -> Result<Vec<ShardResult>, Box<dyn std::error::Error + Send + Sync>> {
-    run(cfg, Some(migration_id)).await
+    run(cfg, migration_id).await
+}
+
+fn local_migration_id(cfg: &Config) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let directory = Path::new(&cfg.checkpoint_dir);
+    std::fs::create_dir_all(directory)?;
+    let key = blake3::hash(cfg.schema.as_bytes()).to_hex();
+    let marker = directory.join(format!(".pg-stream-{key}.id"));
+    match std::fs::read_to_string(&marker) {
+        Ok(id) => return Ok(id),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if directory.join(&cfg.schema).try_exists()? {
+        return Err(std::io::Error::other(
+            "legacy migration checkpoints cannot prove which batches committed; use a fresh target and checkpoint directory",
+        ).into());
+    }
+
+    let mut stage = tempfile::Builder::new()
+        .prefix("pg-stream-")
+        .rand_bytes(20)
+        .tempfile_in(directory)?;
+    let id = stage
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::other("could not create migration ID"))?
+        .to_owned();
+    stage.write_all(id.as_bytes())?;
+    stage.as_file().sync_all()?;
+    match stage.persist_noclobber(&marker) {
+        Ok(_) => {}
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    std::fs::File::open(directory)?.sync_all()?;
+    Ok(std::fs::read_to_string(marker)?)
 }
 
 async fn run(
     mut cfg: Config,
-    migration_id: Option<String>,
+    migration_id: String,
 ) -> Result<Vec<ShardResult>, Box<dyn std::error::Error + Send + Sync>> {
     if cfg.batch_blocks == 0 {
         cfg.batch_blocks = 100;
@@ -177,10 +217,7 @@ async fn run(
         all_shards.extend(shards);
     }
 
-    let migration = match migration_id {
-        Some(id) => Some(Migration::prepare(id, &cfg, &src_conn, &tables, &all_shards).await?),
-        None => None,
-    };
+    let migration = Migration::prepare(migration_id, &cfg, &src_conn, &tables, &all_shards).await?;
 
     // 5. Worker pool
     let total_shards = all_shards.len();
@@ -209,13 +246,9 @@ async fn run(
                 };
                 match s {
                     Some(shard) => {
-                        let res = migrate_one_shard(
-                            cfg.clone(),
-                            snap_id.clone(),
-                            shard,
-                            migration.as_ref(),
-                        )
-                        .await;
+                        let res =
+                            migrate_one_shard(cfg.clone(), snap_id.clone(), shard, &migration)
+                                .await;
                         let _ = res_tx.send(res).await;
                     }
                     None => break,
@@ -252,34 +285,9 @@ async fn migrate_one_shard(
     cfg: Config,
     snapshot_id: String,
     s: Shard,
-    migration: Option<&Migration>,
+    migration: &Migration,
 ) -> ShardResult {
-    // 1. Load or create checkpoint
-    let local_checkpoint = if migration.is_some() {
-        Ok(None)
-    } else {
-        Checkpoint::load(&cfg.checkpoint_dir, &s.schema, &s.table, s.id)
-    };
-    let mut cp = match local_checkpoint {
-        Ok(Some(cp)) => cp,
-        Ok(None) => Checkpoint::new_from_shard(&s),
-        Err(e) => {
-            return ShardResult {
-                shard: s,
-                rows_migrated: 0,
-                error: Some(format!("checkpoint load: {}", e)),
-            };
-        }
-    };
-
-    if cp.status == STATUS_COMPLETE {
-        tracing::info!("{}: already complete, skipping", s);
-        return ShardResult {
-            shard: s,
-            rows_migrated: cp.rows_migrated,
-            error: None,
-        };
-    }
+    let mut cp = Checkpoint::new_from_shard(&s);
 
     // 2. Source connection with snapshot
     let src_conn = match pg::connect(&cfg.source_dsn).await {
@@ -336,39 +344,16 @@ async fn migrate_one_shard(
         }
     };
 
-    // 5. Batch loop: resume from cp.last_block
-    let mut hasher = BatchHasher::new();
-    if let Some(ref root) = cp.merkle_root {
-        hasher.add(root);
-    }
-
-    let mut resume_block = cp.last_block;
-    if cp.rows_migrated > 0 {
-        resume_block = cp.last_block + 1;
-    }
-
+    // Destination receipts are authoritative, including on the first batch.
+    let mut resume_block = s.start_block;
     while resume_block <= s.end_block {
         let batch_end = resume_block
             .saturating_add(cfg.batch_blocks - 1)
             .min(s.end_block);
         let range = resume_block..=batch_end;
-        let batch = match migration {
-            Some(job) => copy_with_receipt(&src_conn, &mut dst_conn, &s, &cols, range, job).await,
-            None => {
-                copy_batch(
-                    &src_conn,
-                    &dst_conn,
-                    &s.schema,
-                    &s.table,
-                    &cols,
-                    resume_block,
-                    batch_end,
-                )
-                .await
-            }
-        };
-        let (n, batch_hash) = match batch {
-            Ok(res) => res,
+        let batch = copy_with_receipt(&src_conn, &mut dst_conn, &s, &cols, range, migration).await;
+        let n = match batch {
+            Ok((n, _)) => n,
             Err(e) => {
                 return ShardResult {
                     shard: s,
@@ -379,20 +364,6 @@ async fn migrate_one_shard(
         };
 
         cp.rows_migrated += n;
-        cp.last_block = batch_end;
-        hasher.add(&batch_hash);
-        cp.merkle_root = Some(hasher.root());
-
-        if migration.is_none()
-            && let Err(e) = cp.save(&cfg.checkpoint_dir)
-        {
-            return ShardResult {
-                shard: s,
-                rows_migrated: cp.rows_migrated,
-                error: Some(format!("checkpoint save: {}", e)),
-            };
-        }
-
         if n > 0 {
             tracing::info!(
                 "{}: batch [{}-{}] -> {} rows (cumulative {})",
@@ -407,17 +378,6 @@ async fn migrate_one_shard(
             break;
         }
         resume_block = batch_end + 1;
-    }
-
-    cp.status = STATUS_COMPLETE.to_string();
-    if migration.is_none()
-        && let Err(e) = cp.save(&cfg.checkpoint_dir)
-    {
-        return ShardResult {
-            shard: s,
-            rows_migrated: cp.rows_migrated,
-            error: Some(format!("final checkpoint save: {}", e)),
-        };
     }
 
     let _ = snapshot::rollback(&src_conn).await;

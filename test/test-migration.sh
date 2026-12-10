@@ -4,7 +4,7 @@
 # Prerequisites:
 #   1. docker compose up -d  (from repo root or docker/ directory)
 #   2. bash test/setup-dvdrental.sh
-#   3. go build ./cmd/pg-stream (from go/ directory)
+#   3. make build-rust (from the repository root)
 #
 # The test performs:
 #   1. Full migration (source → target) with 10 shards
@@ -17,8 +17,9 @@ set -euo pipefail
 
 SRC_DSN="postgres://postgres:test@localhost:5432/dvdrental"
 DST_DSN="postgres://postgres:test@localhost:5433/dvdrental"
-CHECKPOINT_DIR="./checkpoints_test"
-BINARY="${1:-./pg-stream}"
+WORK_DIR="$(mktemp -d)"
+CHECKPOINT_DIR="$WORK_DIR/full"
+BINARY="${1:-./rust/pg-stream}"
 PASS=0
 FAIL=0
 
@@ -28,14 +29,12 @@ fail()  { echo "  ✗ $*"; FAIL=$((FAIL+1)); }
 header(){ echo ""; echo "── $* ──────────────────────────────────"; }
 
 cleanup() {
-  rm -rf "$CHECKPOINT_DIR"
+  rm -rf -- "$WORK_DIR"
 }
 trap cleanup EXIT
 
 # ─── 1. Full migration ────────────────────────────────────────────────────────
 header "Test 1: Full migration (10 shards)"
-rm -rf "$CHECKPOINT_DIR"
-
 "$BINARY" migrate \
   --source "$SRC_DSN" \
   --target "$DST_DSN" \
@@ -61,7 +60,7 @@ header "Test 3: Checkpoint resumption (crash recovery)"
 PGPASSWORD=test psql -h localhost -p 5433 -U postgres -d dvdrental \
   -c "DO \$\$ DECLARE tbl text; BEGIN FOR tbl IN SELECT tablename FROM pg_tables WHERE schemaname='public' LOOP EXECUTE 'TRUNCATE ' || tbl || ' CASCADE'; END LOOP; END \$\$;" -q
 
-rm -rf "$CHECKPOINT_DIR"
+CHECKPOINT_DIR="$WORK_DIR/resume"
 
 # Run migration in background and kill it after 3 seconds.
 "$BINARY" migrate \
@@ -74,17 +73,16 @@ sleep 3
 kill "$MIGRATE_PID" 2>/dev/null || true
 wait "$MIGRATE_PID" 2>/dev/null || true
 
-CHECKPOINT_COUNT=$(find "$CHECKPOINT_DIR" -name "*.json" 2>/dev/null | wc -l)
-info "Checkpoint files saved before kill: $CHECKPOINT_COUNT"
-
-if [[ "$CHECKPOINT_COUNT" -gt 0 ]]; then
-  ok "Checkpoint files were saved before crash"
+JOB_MARKERS=$(find "$CHECKPOINT_DIR" -name '.pg-stream-*.id' 2>/dev/null | wc -l)
+if [[ "$JOB_MARKERS" -eq 1 ]]; then
+  ok "The generated migration ID survived the interruption"
 else
-  fail "No checkpoint files found after kill — checkpoint persistence broken"
+  fail "Expected one durable migration ID before retrying"
+  exit 1
 fi
 
 # Resume migration.
-info "Resuming migration from checkpoints..."
+info "Resuming migration from target receipts..."
 "$BINARY" migrate \
   --source "$SRC_DSN" \
   --target "$DST_DSN" \

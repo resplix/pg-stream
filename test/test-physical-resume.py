@@ -117,7 +117,8 @@ def transfer_base_backup(cli, work, backup, env):
         options = dict(env=dict(env, PG_STREAM_CHAOS_BARRIER=phase), stdin=subprocess.PIPE,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         with child(*args, *resume, **options) as worker:
-            assert read_line(worker, phase) == f"barrier={phase}"
+            line = read_line(worker, phase)
+            assert line == f"barrier={phase}", line
             records = list(wal_frames(state))
             lengths = [len(chunk) for chunk in records[1:]]
             assert lengths == ([] if phase == "backup_before_sync" else [chunk_size, chunk_size])
@@ -192,14 +193,21 @@ def verify_transactional_migration(cli, work, port, env, sql):
     sql("insert into migration_fixture.source_rows "
         "select n, repeat(md5(n::text), 10) from generate_series(1,360) n")
     conn = f"host=127.0.0.1 port={port} user=postgres password={env['PGPASSWORD']} connect_timeout=3"
-    local_state = work / "unused-local-checkpoint"
+    local_state = work / "checkpoint"
     cmd = [cli, "migrate", "--source", conn + " dbname=postgres",
            "--target", conn + " dbname=migration_target", "--schema", "migration_fixture",
-           "--shards", "2", "--workers", "1", "--migration-id", "copy-crash-test",
+           "--shards", "2", "--workers", "1",
            "--checkpoint-dir", str(local_state)]
     args = [*cmd, "--batch-blocks", "2"]
-    receipt_count = "select count(*) from _pg_stream.batch_receipts where migration_id='copy-crash-test'"
+    receipt_count = "select count(*) from _pg_stream.batch_receipts"
     target_count = "select count(*) from migration_fixture.source_rows"
+
+    legacy = work / "legacy-checkpoints"
+    (legacy / "migration_fixture" / "source_rows").mkdir(parents=True)
+    refused = subprocess.run([*cmd[:-2], "--checkpoint-dir", str(legacy), "--batch-blocks", "2"], env=env, text=True,
+                             capture_output=True, timeout=15)
+    assert refused.returncode != 0 and "legacy migration checkpoints" in refused.stderr
+    assert target_sql(target_count) == "0"
 
     for phase in ("migration_before_commit", "migration_after_commit"):
         options = dict(env=dict(env, PG_STREAM_CHAOS_BARRIER=phase), stdin=subprocess.PIPE,
@@ -223,13 +231,16 @@ def verify_transactional_migration(cli, work, port, env, sql):
 
     # Concurrent resumes exercise the target's unique batch claim.
     options = dict(env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    with child(*args, **options) as first, child(*args, **options) as second:
+    markers = list(local_state.glob(".pg-stream-*.id"))
+    assert len(markers) == 1
+    saved_id = markers[0].read_text()
+    with child(*args, **options) as first, child(*args, "--migration-id", saved_id, **options) as second:
         for worker in (first, second):
             output, error = worker.communicate(timeout=25)
             assert worker.returncode == 0, (output, error)
             assert "360 rows" in output and "0 failures" in output
 
-    assert not local_state.exists(), "receipt mode wrote a filesystem checkpoint"
+    assert list(local_state.iterdir()) == markers, "batch progress escaped the target receipts"
     assert target_sql(target_count) == "360"
     assert target_sql("select sum(row_count) from _pg_stream.batch_receipts") == "360"
     fingerprint = ("select md5(string_agg(id::text || ':' || payload, ',' order by id, payload)) "
@@ -331,6 +342,24 @@ def verify_coordinated_backup(cli, work, port, env, sql):
     finally:
         if (extracted / "postmaster.pid").exists():
             run("pg_ctl", "-D", str(extracted), "-m", "immediate", "-t", "10", "stop")
+    for path, message in (
+        (next((directory / "archive").iterdir()), "differs from the durable journal"),
+        (directory / "base" / "base.tar", "do not match their integrity record"),
+    ):
+        with path.open("r+b") as file:
+            original = file.read(1)
+            try:
+                file.seek(0)
+                file.write(bytes([original[0] ^ 1]))
+                file.flush()
+                refused = subprocess.run(args, env=env, text=True, capture_output=True, timeout=15)
+                assert refused.returncode != 0 and message in refused.stderr, refused.stderr
+                assert not refused.stdout.startswith("ready_lsn=")
+            finally:
+                file.seek(0)
+                file.write(original)
+    assert run(*args, env=env, seconds=15) == result
+    print("Rejected same-length corruption in the completed base backup and WAL archive")
     print("Restored the coordinated backup after restarting its WAL capture without recopying the base")
 
 

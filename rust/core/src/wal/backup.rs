@@ -1,7 +1,7 @@
 //! PostgreSQL base-backup acquisition and resumable archive transfer.
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
@@ -84,9 +84,54 @@ pub async fn stream_base_backup(
             return Err(io::Error::other(format!("pg_basebackup produced an empty {name}")).into());
         }
     }
+    let contents = backup_contents(stage.path())?;
+    let mut seal = File::create_new(stage.path().join(INTEGRITY_FILE))?;
+    serde_json::to_writer(&mut seal, &contents)?;
+    seal.sync_all()?;
+    sync_directory(stage.path())?;
     std::fs::rename(stage.path(), output)?;
     sync_directory(parent)?;
     Ok(())
+}
+
+const INTEGRITY_FILE: &str = "pg-stream-integrity.json";
+
+pub(super) fn verify_base_backup(directory: &Path) -> Result<()> {
+    let seal = File::open(directory.join(INTEGRITY_FILE)).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("base backup has no integrity record; take a new backup: {error}"),
+        )
+    })?;
+    let expected: std::collections::BTreeMap<String, Backup> = serde_json::from_reader(seal)?;
+    if expected != backup_contents(directory)? {
+        return Err(
+            io::Error::other("base backup files do not match their integrity record").into(),
+        );
+    }
+    Ok(())
+}
+
+fn backup_contents(directory: &Path) -> Result<std::collections::BTreeMap<String, Backup>> {
+    let mut contents = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| io::Error::other("invalid backup file name"))?;
+        if name == INTEGRITY_FILE {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            return Err(io::Error::other("unexpected non-file in base backup").into());
+        }
+        contents.insert(name, fingerprint(&mut File::open(entry.path())?)?);
+    }
+    if !contents.contains_key("base.tar") || !contents.contains_key("backup_manifest") {
+        return Err(io::Error::other("base backup files are missing").into());
+    }
+    Ok(contents)
 }
 
 /// Records chunk data in the journal before publishing a complete artifact.

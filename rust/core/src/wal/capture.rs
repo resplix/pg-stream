@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -218,8 +218,96 @@ pub fn export_physical_wal(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
-    let mut next = start;
     let mut segment = None;
+    walk_segments(
+        &journal,
+        start,
+        end,
+        segment_size,
+        |position, bytes, last| {
+            if position.is_multiple_of(segment_size) {
+                let name = segment_name(origin.timeline, position, segment_size);
+                segment = Some(fs::File::create_new(staging.path().join(name))?);
+            }
+            let file = segment
+                .as_mut()
+                .ok_or_else(|| invalid("archive segment is missing"))?;
+            file.write_all(bytes)?;
+            if last {
+                file.sync_all()?;
+                segment = None;
+            }
+            Ok(())
+        },
+    )?;
+    #[cfg(unix)]
+    fs::File::open(staging.path())?.sync_all()?;
+    fs::rename(staging.path(), output_dir)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok((end - start) / segment_size)
+}
+
+pub(super) fn verify_physical_wal_archive(
+    state_dir: &Path,
+    archive: &Path,
+    timeline: u32,
+    segment_size: u64,
+    start: u64,
+    end: u64,
+) -> Result<()> {
+    if start >= end || !start.is_multiple_of(segment_size) || !end.is_multiple_of(segment_size) {
+        return Err(invalid("invalid backup WAL archive range").into());
+    }
+    wal_rs::Manifest::open(state_dir.join("MANIFEST"))?;
+    let journal = Writer::open(state_dir)?;
+    let (head, _) = read_head(&journal)?;
+    let (origin, durable_end) =
+        head.ok_or_else(|| invalid("journal has no durable capture header"))?;
+    if origin.timeline != timeline || start < origin.start || end > durable_end {
+        return Err(invalid("archive range does not match the durable WAL capture").into());
+    }
+    let mut file = None;
+    let mut actual = Vec::new();
+    let mut name = String::new();
+    walk_segments(
+        &journal,
+        start,
+        end,
+        segment_size,
+        |position, expected, _| {
+            if position.is_multiple_of(segment_size) {
+                name = segment_name(timeline, position, segment_size);
+                let path = archive.join(&name);
+                let metadata = path.symlink_metadata()?;
+                if !metadata.is_file() || metadata.len() != segment_size {
+                    return Err(invalid("incomplete WAL archive segment").into());
+                }
+                file = Some(fs::File::open(path)?);
+            }
+            actual.resize(expected.len(), 0);
+            file.as_mut()
+                .ok_or_else(|| invalid("archive segment is missing"))?
+                .read_exact(&mut actual)?;
+            if actual != expected {
+                return Err(io::Error::other(format!(
+                    "WAL archive segment {name} differs from the durable journal"
+                ))
+                .into());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn walk_segments(
+    journal: &Writer,
+    start: u64,
+    end: u64,
+    segment_size: u64,
+    mut visit: impl FnMut(u64, &[u8], bool) -> Result<()>,
+) -> Result<()> {
+    let mut next = start;
     for frame in journal.replay().skip(1) {
         let frame = frame?;
         let (offset, payload) = unpack(&frame.payload)?;
@@ -231,41 +319,22 @@ pub fn export_physical_wal(
         let last = usize::try_from(frame_end.min(end) - offset)?;
         let mut bytes = &payload[first..last];
         while !bytes.is_empty() {
-            let within_segment = next % segment_size;
-            if within_segment == 0 {
-                let name = segment_name(origin.timeline, next, segment_size);
-                segment = Some(fs::File::create_new(staging.path().join(name))?);
-            }
             let length = bytes
                 .len()
-                .min(usize::try_from(segment_size - within_segment)?);
-            let file = segment
-                .as_mut()
-                .ok_or_else(|| invalid("archive segment is missing"))?;
-            file.write_all(&bytes[..length])?;
+                .min(usize::try_from(segment_size - next % segment_size)?);
+            let after = next + length as u64;
+            visit(next, &bytes[..length], after.is_multiple_of(segment_size))?;
+            next = after;
             bytes = &bytes[length..];
-            next += u64::try_from(length)?;
-            if next.is_multiple_of(segment_size) {
-                file.sync_all()?;
-                segment = None;
-            }
         }
         if next == end {
-            break;
+            return Ok(());
         }
     }
-    if next != end {
-        return Err(invalid("durable WAL export ended before the requested LSN").into());
-    }
-    #[cfg(unix)]
-    fs::File::open(staging.path())?.sync_all()?;
-    fs::rename(staging.path(), output_dir)?;
-    #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
-    Ok((end - start) / segment_size)
+    Err(invalid("durable WAL export ended before the requested LSN").into())
 }
 
-pub(super) fn segment_name(timeline: u32, offset: u64, segment_size: u64) -> String {
+fn segment_name(timeline: u32, offset: u64, segment_size: u64) -> String {
     let log_id = offset >> 32;
     let segment_id = (offset & u32::MAX as u64) / segment_size;
     format!("{timeline:08X}{log_id:08X}{segment_id:08X}")
