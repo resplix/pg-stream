@@ -3,14 +3,11 @@ use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio_postgres::NoTls;
 
 mod tee_guard;
 use tee_guard::StdoutTeeGuard;
-
-const CDC_SLOT_NAME: &str = "pg_stream_slot_pgbench";
 
 // ============================================
 // Config
@@ -19,6 +16,7 @@ const CDC_SLOT_NAME: &str = "pg_stream_slot_pgbench";
 #[derive(Debug, Clone)]
 struct TestConfig {
     source_host: String,
+    source_container: String,
     source_port: u16,
     source_db: String,
     source_user: String,
@@ -204,7 +202,7 @@ async fn setup_pgbench(config: &TestConfig, scale: i32) -> Result<()> {
         return Ok(());
     }
 
-    let mut cmd = docker_exec("pg-source", &config.source_password);
+    let mut cmd = docker_exec(&config.source_container, &config.source_password);
     cmd.arg("pgbench")
         .arg("-i")
         .arg("-s")
@@ -246,7 +244,7 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
     }
 
     // Sync schema: pg_dump | psql
-    let mut dump_cmd = docker_exec("pg-source", &config.source_password);
+    let mut dump_cmd = docker_exec(&config.source_container, &config.source_password);
     dump_cmd
         .arg("pg_dump")
         .arg("-s")
@@ -326,193 +324,104 @@ async fn verify_migration(config: &TestConfig) -> Result<()> {
 }
 
 // ============================================
-// T2: CDC Streaming
+// T2: Physical WAL capture
 // ============================================
 
-async fn ensure_cdc_publication(config: &TestConfig) -> Result<()> {
+async fn run_physical_workload(config: &TestConfig, seconds: u32) -> Result<()> {
     let client = connect(&config.source_url()).await?;
-    let row = client
+    let state = tempfile::tempdir().context("create physical capture test state")?;
+    let slot = format!("pg_stream_test_{}", std::process::id());
+    client
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)",
-            &[&"pgbench_pub"],
+            "SELECT pg_create_physical_replication_slot($1::text::name, true)",
+            &[&slot],
         )
-        .await?;
-    if row.get::<_, bool>(0) {
-        println!("  pgbench_pub already exists, reusing it");
-    } else {
-        client
-            .batch_execute("CREATE PUBLICATION pgbench_pub FOR ALL TABLES")
-            .await
-            .context("creating pgbench_pub publication")?;
-    }
-    drop(client);
+        .await
+        .context("create physical capture test slot")?;
 
-    Ok(())
-}
-
-async fn setup_cdc(config: &TestConfig, scale: i32) -> Result<()> {
-    // T2 must also work as a standalone CI phase on a fresh database.
-    setup_pgbench(config, scale).await?;
-    ensure_cdc_publication(config).await
-}
-
-async fn drop_inactive_cdc_slot(client: &tokio_postgres::Client) -> Result<()> {
-    let row = client
-        .query_opt(
-            "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
-            &[&CDC_SLOT_NAME],
-        )
-        .await?;
-    if let Some(row) = row {
-        let active: bool = row.get(0);
-        if active {
-            return Err(anyhow!(
-                "replication slot {CDC_SLOT_NAME} is active; refusing to drop a live slot"
-            ));
-        }
-        client
-            .query_one("SELECT pg_drop_replication_slot($1)", &[&CDC_SLOT_NAME])
-            .await
-            .context("dropping inactive CDC test slot")?;
-    }
-    Ok(())
-}
-
-async fn wait_for_cdc_slot(config: &TestConfig, child: &mut Child) -> Result<()> {
-    let client = connect(&config.source_url()).await?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-
-    loop {
-        if let Some(status) = child.try_wait().context("checking wal-stream process")? {
-            return Err(anyhow!(
-                "wal-stream exited before becoming active: {status}"
-            ));
-        }
-
-        let row = client
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_replication_slots \
-                 WHERE slot_name = $1 AND active)",
-                &[&CDC_SLOT_NAME],
-            )
-            .await?;
-        if row.get::<_, bool>(0) {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(anyhow!(
-                "wal-stream slot did not become active within 30 seconds"
-            ));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
-}
-
-async fn run_cdc_workload(config: &TestConfig, seconds: u32) -> Result<()> {
-    let client = connect(&config.source_url()).await?;
-    drop_inactive_cdc_slot(&client).await?;
-    drop(client);
-
-    let mut cmd = Command::new(pg_stream_binary());
-    cmd.arg("wal-stream")
-        .arg("--source")
-        .arg(config.source_url())
-        .arg("--publication")
-        .arg("pgbench_pub")
-        .arg("--slot")
-        .arg(CDC_SLOT_NAME)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-
-    let mut child = cmd.spawn().context("starting wal-stream")?;
-    let stdout = child.stdout.take().context("capturing wal-stream output")?;
-    let event_reader = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        let mut events = Vec::new();
-        while let Some(line) = lines.next_line().await? {
-            if line.starts_with("[INSERT]")
-                || line.starts_with("[UPDATE]")
-                || line.starts_with("[DELETE]")
-            {
-                events.push(line);
-            }
-        }
-        Ok::<_, std::io::Error>(events)
-    });
     let result = async {
-        wait_for_cdc_slot(config, &mut child).await?;
-        run_live_workload(config, seconds).await
+        let start: String = client
+            .query_one("SELECT pg_current_wal_flush_lsn()::text", &[])
+            .await?
+            .get(0);
+        run_live_workload(config, seconds).await?;
+        let end: String = client
+            .query_one("SELECT pg_current_wal_flush_lsn()::text", &[])
+            .await?
+            .get(0);
+        if start == end {
+            return Err(anyhow!("pgbench generated no flushed WAL"));
+        }
+
+        let mut cmd = Command::new(pg_stream_binary());
+        cmd.arg("wal-stream")
+            .arg("--source")
+            .arg(config.source_url())
+            .arg("--slot")
+            .arg(&slot)
+            .arg("--state-dir")
+            .arg(state.path())
+            .arg("--start-lsn")
+            .arg(&start)
+            .arg("--until-lsn")
+            .arg(&end)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+            .await
+            .context("physical capture timed out")?
+            .context("run physical capture")?;
+        let expected = format!("durable_lsn={end}");
+        if !output.status.success()
+            || !String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == expected)
+        {
+            return Err(anyhow!(
+                "physical capture failed to reach {end}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        println!("  Physical WAL captured from {start} through {end}");
+        Ok(())
     }
     .await;
 
-    // Stop and reap the stream in both success and error paths. kill_on_drop
-    // also covers cancellation when the harness receives Ctrl+C.
-    let stop_result = match child.try_wait().context("checking wal-stream process")? {
-        Some(status) => Err(anyhow!("wal-stream exited during the workload: {status}")),
-        None => match child.kill().await {
-            Ok(()) => Ok(()),
-            Err(_) if child.try_wait().ok().flatten().is_some() => Ok(()),
-            Err(err) => Err(err).context("stopping wal-stream"),
-        },
-    };
-
-    let operation_result = match (result, stop_result) {
-        (Err(err), _) => Err(err),
-        (Ok(()), Err(err)) => Err(err),
+    let cleanup = drop_physical_test_slot(&client, &slot).await;
+    match (result, cleanup) {
+        (Err(error), Err(cleanup)) => Err(error.context(format!("slot cleanup failed: {cleanup}"))),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
-    };
+    }
+}
 
-    let events = event_reader
-        .await
-        .context("waiting for wal-stream event collector")?
-        .context("reading wal-stream events")?;
-
-    if let Err(operation_err) = operation_result {
-        let cleanup_result = async {
-            let client = connect(&config.source_url()).await?;
-            drop_inactive_cdc_slot(&client).await
+async fn drop_physical_test_slot(client: &tokio_postgres::Client, slot: &str) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = client
+            .query_opt(
+                "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
+                &[&slot],
+            )
+            .await?;
+        match status.map(|row| row.get::<_, bool>(0)) {
+            None => return Ok(()),
+            Some(false) => {
+                client
+                    .query_one("SELECT pg_drop_replication_slot($1)", &[&slot])
+                    .await?;
+                return Ok(());
+            }
+            Some(true) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Some(true) => return Err(anyhow!("physical test slot {slot} is still active")),
         }
-        .await;
-        return match cleanup_result {
-            Ok(()) => Err(operation_err),
-            Err(cleanup_err) => Err(operation_err.context(format!(
-                "also failed to clean up the CDC test slot: {cleanup_err}"
-            ))),
-        };
     }
-
-    let pgbench_events: Vec<_> = events
-        .iter()
-        .filter(|line| line.contains("public.pgbench_"))
-        .collect();
-    let inserts = pgbench_events
-        .iter()
-        .filter(|line| line.starts_with("[INSERT]"))
-        .count();
-    let updates = pgbench_events
-        .iter()
-        .filter(|line| line.starts_with("[UPDATE]"))
-        .count();
-    if inserts == 0 || updates == 0 {
-        let client = connect(&config.source_url()).await?;
-        drop_inactive_cdc_slot(&client)
-            .await
-            .context("cleaning up CDC slot after missing decoded events")?;
-        return Err(anyhow!(
-            "CDC did not decode expected pgbench changes ({} events, {inserts} inserts, {updates} updates)",
-            pgbench_events.len()
-        ));
-    }
-    println!(
-        "  CDC decoded {} pgbench changes ({inserts} inserts, {updates} updates)",
-        pgbench_events.len()
-    );
-    Ok(())
 }
 
 async fn run_live_workload(config: &TestConfig, seconds: u32) -> Result<()> {
-    let mut cmd = docker_exec("pg-source", &config.source_password);
+    let mut cmd = docker_exec(&config.source_container, &config.source_password);
     cmd.arg("pgbench")
         .arg("-c")
         .arg("10")
@@ -527,31 +436,6 @@ async fn run_live_workload(config: &TestConfig, seconds: u32) -> Result<()> {
         .arg(&config.source_db);
 
     run_child(cmd).await
-}
-
-async fn verify_cdc_stream(config: &TestConfig) -> Result<()> {
-    let client = connect(&config.source_url()).await?;
-    let row = client
-        .query_opt(
-            "SELECT \
-                 pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)), \
-                 pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) \
-             FROM pg_replication_slots WHERE slot_name = $1",
-            &[&CDC_SLOT_NAME],
-        )
-        .await?
-        .ok_or_else(|| anyhow!("CDC replication slot {CDC_SLOT_NAME} was not found"))?;
-
-    let retained_wal: Option<String> = row.get(0);
-    let unconfirmed_wal: Option<String> = row.get(1);
-    drop_inactive_cdc_slot(&client).await?;
-
-    println!(
-        "  Slot: {CDC_SLOT_NAME}, WAL retained: {}, consumer unconfirmed: {} (test slot removed)",
-        retained_wal.unwrap_or_else(|| "unknown".into()),
-        unconfirmed_wal.unwrap_or_else(|| "unknown".into())
-    );
-    Ok(())
 }
 
 // ============================================
@@ -636,7 +520,6 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
     let c2b = cfg.clone();
     let c2c = cfg.clone();
     let c3 = cfg.clone();
-    let c3b = cfg.clone();
     let c4 = cfg.clone();
     let c4b = cfg.clone();
 
@@ -670,20 +553,17 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
             })),
         },
         TestPhase {
-            name: "T2: pgbench + Live Workload (CDC Streaming)".into(),
+            name: "T2: pgbench + Physical WAL capture".into(),
             setup: Some(Box::new(move || {
                 let c = c2c.clone();
                 let scale = c.pgbench_scale;
-                Box::pin(async move { setup_cdc(&c, scale).await })
+                Box::pin(async move { setup_pgbench(&c, scale).await })
             })),
             run: Some(Box::new(move || {
                 let c = c3.clone();
-                Box::pin(async move { run_cdc_workload(&c, 30).await })
+                Box::pin(async move { run_physical_workload(&c, 30).await })
             })),
-            verify: Some(Box::new(move || {
-                let c = c3b.clone();
-                Box::pin(async move { verify_cdc_stream(&c).await })
-            })),
+            verify: None,
         },
         TestPhase {
             name: "T3: IMDB (Realistic Data)".into(),
@@ -748,7 +628,12 @@ async fn main() -> Result<()> {
 
     let config = TestConfig {
         source_host: "localhost".into(),
-        source_port: 5432,
+        source_container: std::env::var("PG_STREAM_TEST_SOURCE_CONTAINER")
+            .unwrap_or_else(|_| "pg-source".into()),
+        source_port: std::env::var("PG_STREAM_TEST_SOURCE_PORT")
+            .unwrap_or_else(|_| "5432".into())
+            .parse()
+            .context("parse PG_STREAM_TEST_SOURCE_PORT")?,
         source_db: "dvdrental".into(),
         source_user: "postgres".into(),
         source_password: "test".into(),

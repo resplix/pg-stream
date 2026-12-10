@@ -1,11 +1,10 @@
 use clap::{Parser, Subcommand};
-use pg_stream_core::wal::decoder::PgLsn;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
     name = "pg-stream",
-    about = "Verifiable Change Data Capture for PostgreSQL — CTID-sharded snapshots and WAL streaming"
+    about = "PostgreSQL snapshot migration, verification, and physical WAL capture"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -24,24 +23,40 @@ enum Commands {
         schema: String,
         #[arg(long, default_value_t = 8, help = "number of shards per table")]
         shards: usize,
-        #[arg(long, default_value_t = 0, help = "concurrent workers (default: same as --shards)")]
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "concurrent workers (default: same as --shards)"
+        )]
         workers: usize,
-        #[arg(long = "batch-blocks", default_value_t = 100, help = "heap blocks per checkpoint batch")]
+        #[arg(
+            long = "batch-blocks",
+            default_value_t = 100,
+            help = "heap blocks per checkpoint batch"
+        )]
         batch_blocks: u32,
-        #[arg(long = "checkpoint-dir", default_value = "./checkpoints", help = "checkpoint directory")]
+        #[arg(
+            long = "checkpoint-dir",
+            default_value = "./checkpoints",
+            help = "checkpoint directory"
+        )]
         checkpoint_dir: String,
     },
-    /// Stream WAL logical replication changes to stdout
-    #[command(name = "wal-stream")]
+    /// Stream raw PostgreSQL WAL into a durable local journal.
+    #[command(name = "wal-stream", alias = "physical-capture")]
     WalStream {
-        #[arg(long, help = "source PostgreSQL DSN (required)")]
+        #[arg(long)]
         source: String,
-        #[arg(long, default_value = "pg_stream_slot", help = "replication slot name")]
+        #[arg(long)]
         slot: String,
-        #[arg(long, help = "publication name (required)")]
-        publication: String,
-        #[arg(long = "proto-version", default_value_t = 0, help = "force proto_version (0 = auto-negotiate)")]
-        proto_version: u32,
+        #[arg(long)]
+        state_dir: std::path::PathBuf,
+        #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
+        start_lsn: Option<String>,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        until_lsn: Option<String>,
     },
     /// Compare row counts and checksums between source and target
     Verify {
@@ -116,34 +131,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Commands::WalStream {
             source,
             slot,
-            publication,
-            proto_version,
+            state_dir,
+            start_lsn,
+            resume: _,
+            until_lsn,
         } => {
-            let cfg = pg_stream_core::wal::decoder::Config {
-                source_dsn: source,
-                slot_name: slot.clone(),
-                publication_names: vec![publication.clone()],
-                proto_version,
-                standby_timeout: std::time::Duration::from_secs(10),
-            };
-
-            let mut decoder = pg_stream_core::wal::decoder::Decoder::new(cfg);
-            decoder.connect().await?;
-            decoder.create_slot().await?;
-
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<pg_stream_core::wal::decoder::Change>(256);
-
-            tokio::spawn(async move {
-                while let Some(c) = rx.recv().await {
-                    println!(
-                        "[{}] {}.{} LSN={} cols={:?} new={:?}",
-                        c.kind, c.schema, c.table, c.lsn, c.columns, c.new_values
-                    );
-                }
-            });
-
-            println!("wal-stream: streaming from slot \"{}\" (publication \"{}\")", slot, publication);
-            decoder.start(PgLsn::from(0), tx).await?;
+            let start_lsn = start_lsn
+                .as_deref()
+                .map(pg_walstream::types::parse_lsn)
+                .transpose()?;
+            let until_lsn = until_lsn
+                .as_deref()
+                .map(pg_walstream::types::parse_lsn)
+                .transpose()?;
+            let durable = pg_stream_core::wal::capture::capture_physical_wal(
+                &source, &slot, &state_dir, start_lsn, until_lsn,
+            )
+            .await?;
+            println!("durable_lsn={durable}");
         }
         Commands::Verify {
             source,
