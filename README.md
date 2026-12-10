@@ -302,11 +302,13 @@ pg-stream/
 
 ## Resume a direct database migration
 
-Use `pg-stream migrate --migration-id ID` to stream rows into a running target
-and commit each batch and its receipt in one target transaction. Prepare the
+`pg-stream migrate` streams rows into a running target and commits each batch
+and its receipt in one target transaction. The checkpoint directory stores the
+automatically generated job ID. Use `--migration-id ID` to supply the ID explicitly. Prepare the
 target tables first. The target role must be able to create and use the
-`_pg_stream` receipt schema. Retry with the same ID, source, target, and
-shard and batch options. This mode reads progress from the target receipts.
+`_pg_stream` receipt schema. Retry with the same checkpoint directory or explicit ID, source, target, and
+shard and batch options. Legacy filesystem checkpoints require a fresh target
+and checkpoint directory because they cannot prove what the target committed. This mode reads progress from the target receipts.
 
 Keep the source tables unchanged between attempts. An interrupted process
 cannot continue using the previous process's PostgreSQL snapshot. Retain the
@@ -327,8 +329,10 @@ pg-stream backup-job --host db.example.com --user backup --slot backup_job \
 
 The output directory holds the completed backup in `base/`, the capture journal
 in `wal/`, and full PostgreSQL WAL segments in `archive/`. The job publishes
-`ready.json` only after the archive covers the backup manifest's entire
-required WAL range. It reuses a completed base backup after interruption and
+`ready.json` after comparing the full required archive range with the durable
+WAL journal and verifying the base backup's integrity record. Leave both the
+journal and the integrity record in place to revalidate a completed job.
+Backups created before integrity records were added need a new acquisition. It reuses a completed base backup after interruption and
 restarts an incomplete acquisition. WAL capture resumes from the last durable
 source position. The job supports a single timeline and may wait for the last
 required segment to finish. [PostgreSQL backup manifest WAL ranges](https://www.postgresql.org/docs/18/backup-manifest-wal-ranges.html)
