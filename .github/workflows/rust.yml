@@ -46,5 +46,5 @@ jobs:
         run: |
           cargo test --locked -p pg-stream-core --features physical-chaos
           cargo build --locked -p pg-stream-cli --features physical-chaos
-      - name: Run physical WAL chaos and point-in-time recovery
+      - name: Run backup transfer and physical WAL recovery chaos tests
         run: python3 test/test-physical-resume.py rust/target/debug/pg-stream
