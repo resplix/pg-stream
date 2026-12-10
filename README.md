@@ -292,12 +292,12 @@ pg-stream/
 
 [`docs/postgres-internals.md`](docs/postgres-internals.md) covers:
 
-- **CTID** — format, physical storage, UPDATE/VACUUM behaviour, petabyte scale math
-- **WAL** — LSN, segments, logical decoding pipeline
-- **Logical Replication Protocol** — proto_version 1–4 message types, slot lifecycle
-- **Version Compatibility Matrix** — feature availability per PG version, backup/restore rules (physical vs logical vs pg-stream)
-- **Checkpointing** — atomic write model, failure recovery walkthrough
-- **Merkle Verification** — tree construction, BatchHasher, planned target-side verification
+- **CTID** - format, physical storage, UPDATE/VACUUM behaviour, petabyte scale math
+- **WAL** - LSN, segments, logical decoding pipeline
+- **Logical Replication Protocol** - proto_version 1–4 message types, slot lifecycle
+- **Version Compatibility Matrix** - feature availability per PG version, backup/restore rules (physical vs logical vs pg-stream)
+- **Checkpointing** - atomic write model, failure recovery walkthrough
+- **Merkle Verification** - tree construction, BatchHasher, planned target-side verification
 
 
 ## Physical WAL recovery tests
