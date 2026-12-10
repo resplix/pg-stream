@@ -1,6 +1,10 @@
 //! Experimental durable capture of a single PostgreSQL physical WAL timeline.
 
-use std::{io, path::Path};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
 
 use pg_walstream::{CancellationToken, Lsn, connection::PgReplicationConnection, types::parse_lsn};
 use serde::{Deserialize, Serialize};
@@ -122,6 +126,96 @@ pub async fn capture_physical_wal(
             _ => return Err(invalid("unexpected physical replication message").into()),
         }
     }
+}
+
+/// Writes a segment-aligned range of durable capture bytes as a PostgreSQL archive.
+/// The output directory is published only after every segment has been written.
+pub fn export_physical_wal(
+    state_dir: &Path,
+    output_dir: &Path,
+    segment_size: u64,
+    start: u64,
+    end: u64,
+) -> Result<u64> {
+    if !(1 << 20..=1 << 30).contains(&segment_size) || !segment_size.is_power_of_two() {
+        return Err(invalid("segment size must be a power of two from 1 MiB to 1 GiB").into());
+    }
+    if start >= end || !start.is_multiple_of(segment_size) || !end.is_multiple_of(segment_size) {
+        return Err(invalid("export requires an increasing segment-aligned LSN range").into());
+    }
+    if output_dir.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "archive output already exists",
+        )
+        .into());
+    }
+    // Open only an existing journal; Writer holds the lock while we replay it.
+    wal_rs::Manifest::open(state_dir.join("MANIFEST"))?;
+    let journal = Writer::open(state_dir)?;
+    let (head, _) = read_head(&journal)?;
+    let (origin, durable_end) =
+        head.ok_or_else(|| invalid("journal has no durable capture header"))?;
+    if start < origin.start || end > durable_end {
+        return Err(invalid("export range is outside the durable WAL capture").into());
+    }
+
+    let parent = output_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::tempdir_in(parent)?;
+    let mut next = start;
+    let mut segment = None;
+    for frame in journal.replay().skip(1) {
+        let frame = frame?;
+        let (offset, payload) = unpack(&frame.payload)?;
+        let frame_end = end_offset(offset, payload.len())?;
+        if frame_end <= next {
+            continue;
+        }
+        let first = usize::try_from(next - offset)?;
+        let last = usize::try_from(frame_end.min(end) - offset)?;
+        let mut bytes = &payload[first..last];
+        while !bytes.is_empty() {
+            let within_segment = next % segment_size;
+            if within_segment == 0 {
+                let name = segment_name(origin.timeline, next, segment_size);
+                segment = Some(fs::File::create_new(staging.path().join(name))?);
+            }
+            let length = bytes
+                .len()
+                .min(usize::try_from(segment_size - within_segment)?);
+            let file = segment
+                .as_mut()
+                .ok_or_else(|| invalid("archive segment is missing"))?;
+            file.write_all(&bytes[..length])?;
+            bytes = &bytes[length..];
+            next += u64::try_from(length)?;
+            if next.is_multiple_of(segment_size) {
+                file.sync_all()?;
+                segment = None;
+            }
+        }
+        if next == end {
+            break;
+        }
+    }
+    if next != end {
+        return Err(invalid("durable WAL export ended before the requested LSN").into());
+    }
+    #[cfg(unix)]
+    fs::File::open(staging.path())?.sync_all()?;
+    fs::rename(staging.path(), output_dir)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok((end - start) / segment_size)
+}
+
+fn segment_name(timeline: u32, offset: u64, segment_size: u64) -> String {
+    let log_id = offset >> 32;
+    let segment_id = (offset & u32::MAX as u64) / segment_size;
+    format!("{timeline:08X}{log_id:08X}{segment_id:08X}")
 }
 
 fn recover_head(
@@ -293,8 +387,6 @@ fn end_offset(offset: u64, size: usize) -> Result<u64> {
 
 #[cfg(feature = "physical-chaos")]
 fn barrier(phase: &str) -> io::Result<()> {
-    use std::io::Write;
-
     if std::env::var("PG_STREAM_CHAOS_BARRIER").as_deref() == Ok(phase) {
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "barrier={phase}")?;
