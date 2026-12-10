@@ -284,8 +284,7 @@ pg-stream/
 | MVCC snapshot export | All shards see the same consistent state |
 | Per-shard JSON checkpoints | Atomic write-rename; crash → resume in O(last_batch) |
 | BLAKE3 Merkle tree | Tamper-evident batch proofs without re-reading source |
-| `pg-walstream` for WAL | Native async PostgreSQL wire protocol replication, proto_version negotiation, keepalive and standby feedback |
-| proto_version auto-negotiation | Supports PG 13–17 out of the box |
+| `pg-walstream` for WAL | Physical replication protocol, keepalives, and standby feedback |
 
 ---
 
@@ -310,8 +309,21 @@ for a new journal and `--resume` with the same source, slot, and
 Resume validates the source system identifier and timeline before streaming,
 and feedback advances only when the corresponding contiguous bytes are durable.
 
-The capture format is a local journal. Standby restore, timeline transitions,
-and automatic reconnection remain future work.
+Use `wal-export` to turn a durable, segment-aligned range into a PostgreSQL
+archive. Set `--segment-size` to the source's `wal_segment_size` in bytes.
+The output directory must be new, and `--until-lsn` is exclusive.
+
+```sh
+pg-stream wal-export --state-dir ./checkpoints/physical-wal \
+  --output-dir ./wal-archive --segment-size 16777216 \
+  --start-lsn 0/02000000 --until-lsn 0/04000000
+```
+
+Use the archive with a compatible base backup of the same PostgreSQL cluster
+and an unbroken WAL range covering the backup and recovery target. Configure
+PostgreSQL's `restore_command`, `recovery_target_lsn`, and `recovery.signal`
+on the backup copy. PostgreSQL performs recovery. The capture and export
+commands cover one timeline. [PostgreSQL archive recovery](https://www.postgresql.org/docs/18/continuous-archiving.html)
 
 Run the chaos campaign on Linux with PostgreSQL tools on `PATH`:
 
@@ -323,6 +335,9 @@ python3 test/test-physical-resume.py rust/target/debug/pg-stream
 The test disconnects the receiver from disposable PostgreSQL and kills it at
 two barriers, one before journal sync and one after sync but before feedback.
 It compares the recovered bytes to the original WAL across a segment boundary.
+It also takes a base backup without bundled WAL, stops the source, and verifies
+that PostgreSQL restores from the exported archive to the selected LSN. Rows
+committed after that target are absent from the restored database.
 The test-only feature enables those barriers. To inject the initial disconnect
 through the fault harness TCP proxy, pass a second binary path:
 
