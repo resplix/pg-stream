@@ -300,6 +300,19 @@ pg-stream/
 - **Merkle Verification** - tree construction, BatchHasher, planned target-side verification
 
 
+## Resume a direct database migration
+
+Use `pg-stream migrate --migration-id ID` to stream rows into a running target
+and commit each batch and its receipt in one target transaction. Prepare the
+target tables first. The target role must be able to create and use the
+`_pg_stream` receipt schema. Retry with the same ID, source, target, and
+shard and batch options. This mode reads progress from the target receipts.
+
+Keep the source tables unchanged between attempts. An interrupted process
+cannot continue using the previous process's PostgreSQL snapshot. Retain the
+target tables and receipts while a migration can still resume. The receipt
+prevents a committed batch from being applied twice.
+
 ## Physical WAL recovery tests
 
 The CLI's `wal-stream` command captures raw PostgreSQL WAL from a precreated
