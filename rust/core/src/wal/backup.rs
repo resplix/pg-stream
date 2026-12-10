@@ -69,11 +69,13 @@ pub fn transfer_backup(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     if output.symlink_metadata().is_ok() {
-        if resume
-            && progress.bytes == expected.bytes
-            && fingerprint(&mut File::open(output)?)? == expected
-        {
-            return Ok(expected.bytes);
+        if resume && progress.bytes == expected.bytes {
+            let mut existing = File::open(output)?;
+            if fingerprint(&mut existing)? == expected {
+                existing.sync_all()?;
+                sync_directory(parent)?;
+                return Ok(expected.bytes);
+            }
         }
         return Err(
             io::Error::new(io::ErrorKind::AlreadyExists, "backup output already exists").into(),
@@ -108,8 +110,7 @@ pub fn transfer_backup(
     }
     stage.as_file().sync_all()?;
     stage.persist_noclobber(output)?;
-    #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
+    sync_directory(parent)?;
     Ok(bytes)
 }
 
@@ -150,6 +151,12 @@ fn fingerprint(file: &mut File) -> Result<Backup> {
         bytes,
         blake3: hash.finalize().to_hex().to_string(),
     })
+}
+
+fn sync_directory(_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(_path)?.sync_all()?;
+    Ok(())
 }
 
 fn chunk_len(remaining: u64) -> usize {
