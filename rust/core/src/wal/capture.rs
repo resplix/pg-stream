@@ -386,7 +386,7 @@ fn end_offset(offset: u64, size: usize) -> Result<u64> {
 }
 
 #[cfg(feature = "physical-chaos")]
-pub(super) fn barrier(phase: &str) -> io::Result<()> {
+pub(crate) fn barrier(phase: &str) -> io::Result<()> {
     if std::env::var("PG_STREAM_CHAOS_BARRIER").as_deref() == Ok(phase) {
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "barrier={phase}")?;

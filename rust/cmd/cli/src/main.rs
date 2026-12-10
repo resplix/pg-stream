@@ -41,6 +41,8 @@ enum Commands {
             help = "checkpoint directory"
         )]
         checkpoint_dir: String,
+        #[arg(long, help = "Use target receipts for this frozen-source migration ID")]
+        migration_id: Option<String>,
     },
     /// Stream raw PostgreSQL WAL into a durable local journal.
     #[command(name = "wal-stream", alias = "physical-capture")]
@@ -126,11 +128,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             workers,
             batch_blocks,
             checkpoint_dir,
+            migration_id,
         } => {
             let actual_workers = if workers == 0 { shards } else { workers };
             println!(
-                "migrate: source={} target={} schema={} shards={} workers={} batch={} blocks",
-                source, target, schema, shards, actual_workers, batch_blocks
+                "migrate: schema={} shards={} workers={} batch={} blocks",
+                schema, shards, actual_workers, batch_blocks
             );
 
             let cfg = pg_stream_core::migrate::Config {
@@ -144,7 +147,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 workers: actual_workers,
             };
 
-            let results = pg_stream_core::migrate::migrate(cfg).await?;
+            let results = match migration_id {
+                Some(id) => pg_stream_core::migrate::migrate_with_receipts(cfg, id).await?,
+                None => pg_stream_core::migrate::migrate(cfg).await?,
+            };
 
             let mut total_rows = 0i64;
             let mut failures = 0;

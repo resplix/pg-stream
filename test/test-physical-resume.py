@@ -177,6 +177,83 @@ def stream_base_backup(cli, work, source_port, env, sql):
     return target
 
 
+def verify_transactional_migration(cli, work, port, env, sql):
+    sql("create database migration_target")
+    ddl = ("create schema migration_fixture; "
+           "create table migration_fixture.source_rows(id int, payload text)")
+    sql(ddl)
+
+    def target_sql(statement):
+        return run("psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
+                   "-p", str(port), "-U", "postgres", "-d", "migration_target", "-c",
+                   statement, env=env)
+
+    target_sql(ddl)
+    sql("insert into migration_fixture.source_rows "
+        "select n, repeat(md5(n::text), 10) from generate_series(1,360) n")
+    conn = f"host=127.0.0.1 port={port} user=postgres password={env['PGPASSWORD']} connect_timeout=3"
+    local_state = work / "unused-local-checkpoint"
+    cmd = [cli, "migrate", "--source", conn + " dbname=postgres",
+           "--target", conn + " dbname=migration_target", "--schema", "migration_fixture",
+           "--shards", "2", "--workers", "1", "--migration-id", "copy-crash-test",
+           "--checkpoint-dir", str(local_state)]
+    args = [*cmd, "--batch-blocks", "2"]
+    receipt_count = "select count(*) from _pg_stream.batch_receipts where migration_id='copy-crash-test'"
+    target_count = "select count(*) from migration_fixture.source_rows"
+
+    for phase in ("migration_before_commit", "migration_after_commit"):
+        options = dict(env=dict(env, PG_STREAM_CHAOS_BARRIER=phase), stdin=subprocess.PIPE,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with child(*args, **options) as worker:
+            wait_for_barrier(worker, phase)
+            receipts = int(target_sql(receipt_count))
+            rows = int(target_sql(target_count))
+            if phase == "migration_before_commit":
+                assert (receipts, rows) == (0, 0)
+            else:
+                assert receipts == 1 and 0 < rows < 360
+                assert int(target_sql("select sum(row_count) from _pg_stream.batch_receipts")) == rows
+            worker.kill()
+            worker.communicate(timeout=5)
+            assert worker.returncode == -signal.SIGKILL
+
+    changed = subprocess.run([*cmd, "--batch-blocks", "3"], env=env, text=True,
+                             capture_output=True, timeout=15)
+    assert changed.returncode != 0 and "different source, target layout, or batch plan" in changed.stderr
+
+    # Concurrent resumes exercise the target's unique batch claim.
+    options = dict(env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    with child(*args, **options) as first, child(*args, **options) as second:
+        for worker in (first, second):
+            output, error = worker.communicate(timeout=25)
+            assert worker.returncode == 0, (output, error)
+            assert "360 rows" in output and "0 failures" in output
+
+    assert not local_state.exists(), "receipt mode wrote a filesystem checkpoint"
+    assert target_sql(target_count) == "360"
+    assert target_sql("select sum(row_count) from _pg_stream.batch_receipts") == "360"
+    fingerprint = ("select md5(string_agg(id::text || ':' || payload, ',' order by id, payload)) "
+                   "from migration_fixture.source_rows")
+    assert sql(fingerprint) == target_sql(fingerprint)
+    print("Verified live target migration through both commit crash barriers and concurrent resume")
+
+
+def wait_for_barrier(worker, phase):
+    deadline = time.monotonic() + 10
+    buffered = b""
+    while time.monotonic() < deadline:
+        if not select.select([worker.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+            break
+        data = os.read(worker.stdout.fileno(), 4096)
+        if not data:
+            _, error = worker.communicate(timeout=5)
+            raise AssertionError(f"{phase} exited early: {error}")
+        buffered += data
+        if f"barrier={phase}".encode() in buffered.splitlines():
+            return
+    raise AssertionError(f"timed out waiting for {phase}: {buffered!r}")
+
+
 def verify_point_in_time_restore(cli, work, source_data, source_port, env, sql):
     archive = work / "archive"
     state = work / "pitr-capture"
@@ -375,6 +452,7 @@ def campaign(cli, proxy_bin, work):
 
         print(f"Verified {end - start} physical WAL bytes across {segments} segments "
               "after disconnect and both crash barriers")
+        verify_transactional_migration(cli, work, port, env, sql)
         verify_point_in_time_restore(cli, work, data, port, env, sql)
     finally:
         if (data / "postmaster.pid").exists():

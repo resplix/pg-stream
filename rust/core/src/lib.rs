@@ -1,6 +1,7 @@
 pub mod ctid;
 pub mod migrate;
 pub mod pg;
+mod receipts;
 pub mod scan;
 pub mod shard;
 pub mod snapshot;

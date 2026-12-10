@@ -1,15 +1,17 @@
-use std::path::Path;
-use std::sync::Arc;
-use std::pin::pin;
+use blake3;
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use md5::{Digest as Md5Digest, Md5};
-use blake3;
+use std::ops::RangeInclusive;
+use std::path::Path;
+use std::pin::pin;
+use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, IsolationLevel};
 
 use crate::pg;
-use crate::shard::{self, Checkpoint, Shard, STATUS_COMPLETE};
+use crate::receipts::{Claim, Migration};
+use crate::shard::{self, Checkpoint, STATUS_COMPLETE, Shard};
 use crate::snapshot;
 
 // ---------------------------------------------------------------------------
@@ -110,7 +112,23 @@ pub struct ShardResult {
 // ---------------------------------------------------------------------------
 
 pub async fn migrate(
+    cfg: Config,
+) -> Result<Vec<ShardResult>, Box<dyn std::error::Error + Send + Sync>> {
+    run(cfg, None).await
+}
+
+/// Streams batches to the target and commits an apply receipt with each batch.
+/// The source tables must remain unchanged across attempts with the same ID.
+pub async fn migrate_with_receipts(
+    cfg: Config,
+    migration_id: String,
+) -> Result<Vec<ShardResult>, Box<dyn std::error::Error + Send + Sync>> {
+    run(cfg, Some(migration_id)).await
+}
+
+async fn run(
     mut cfg: Config,
+    migration_id: Option<String>,
 ) -> Result<Vec<ShardResult>, Box<dyn std::error::Error + Send + Sync>> {
     if cfg.batch_blocks == 0 {
         cfg.batch_blocks = 100;
@@ -142,7 +160,13 @@ pub async fn migrate(
     let mut all_shards = Vec::new();
     for table in &tables {
         let cr = pg::get_ctid_range(&src_conn, &cfg.schema, table).await?;
-        let shards = shard::plan(&cfg.schema, table, cr.min_block, cr.max_block, cfg.num_shards);
+        let shards = shard::plan(
+            &cfg.schema,
+            table,
+            cr.min_block,
+            cr.max_block,
+            cfg.num_shards,
+        );
         tracing::info!(
             table = %format!("{}.{}", cfg.schema, table),
             blocks = cr.total_blocks,
@@ -152,6 +176,11 @@ pub async fn migrate(
         );
         all_shards.extend(shards);
     }
+
+    let migration = match migration_id {
+        Some(id) => Some(Migration::prepare(id, &cfg, &src_conn, &tables, &all_shards).await?),
+        None => None,
+    };
 
     // 5. Worker pool
     let total_shards = all_shards.len();
@@ -170,6 +199,7 @@ pub async fn migrate(
         let res_tx = res_tx.clone();
         let cfg = cfg.clone();
         let snap_id = snapshot_id.clone();
+        let migration = migration.clone();
 
         let handle = tokio::spawn(async move {
             loop {
@@ -179,7 +209,13 @@ pub async fn migrate(
                 };
                 match s {
                     Some(shard) => {
-                        let res = migrate_one_shard(cfg.clone(), snap_id.clone(), shard).await;
+                        let res = migrate_one_shard(
+                            cfg.clone(),
+                            snap_id.clone(),
+                            shard,
+                            migration.as_ref(),
+                        )
+                        .await;
                         let _ = res_tx.send(res).await;
                     }
                     None => break,
@@ -191,7 +227,7 @@ pub async fn migrate(
     drop(res_tx);
 
     for h in handles {
-        let _ = h.await;
+        h.await?;
     }
 
     // 6. Rollback snapshot transaction on source
@@ -212,9 +248,19 @@ pub async fn migrate(
     Ok(out)
 }
 
-async fn migrate_one_shard(cfg: Config, snapshot_id: String, s: Shard) -> ShardResult {
+async fn migrate_one_shard(
+    cfg: Config,
+    snapshot_id: String,
+    s: Shard,
+    migration: Option<&Migration>,
+) -> ShardResult {
     // 1. Load or create checkpoint
-    let mut cp = match Checkpoint::load(&cfg.checkpoint_dir, &s.schema, &s.table, s.id) {
+    let local_checkpoint = if migration.is_some() {
+        Ok(None)
+    } else {
+        Checkpoint::load(&cfg.checkpoint_dir, &s.schema, &s.table, s.id)
+    };
+    let mut cp = match local_checkpoint {
         Ok(Some(cp)) => cp,
         Ok(None) => Checkpoint::new_from_shard(&s),
         Err(e) => {
@@ -255,7 +301,7 @@ async fn migrate_one_shard(cfg: Config, snapshot_id: String, s: Shard) -> ShardR
     }
 
     // 3. Target connection
-    let dst_conn = match pg::connect(&cfg.target_dsn).await {
+    let mut dst_conn = match pg::connect(&cfg.target_dsn).await {
         Ok(c) => c,
         Err(e) => {
             return ShardResult {
@@ -302,22 +348,26 @@ async fn migrate_one_shard(cfg: Config, snapshot_id: String, s: Shard) -> ShardR
     }
 
     while resume_block <= s.end_block {
-        let mut batch_end = resume_block + cfg.batch_blocks - 1;
-        if batch_end > s.end_block {
-            batch_end = s.end_block;
-        }
-
-        let (n, batch_hash) = match copy_batch(
-            &src_conn,
-            &dst_conn,
-            &s.schema,
-            &s.table,
-            &cols,
-            resume_block,
-            batch_end,
-        )
-        .await
-        {
+        let batch_end = resume_block
+            .saturating_add(cfg.batch_blocks - 1)
+            .min(s.end_block);
+        let range = resume_block..=batch_end;
+        let batch = match migration {
+            Some(job) => copy_with_receipt(&src_conn, &mut dst_conn, &s, &cols, range, job).await,
+            None => {
+                copy_batch(
+                    &src_conn,
+                    &dst_conn,
+                    &s.schema,
+                    &s.table,
+                    &cols,
+                    resume_block,
+                    batch_end,
+                )
+                .await
+            }
+        };
+        let (n, batch_hash) = match batch {
             Ok(res) => res,
             Err(e) => {
                 return ShardResult {
@@ -333,7 +383,9 @@ async fn migrate_one_shard(cfg: Config, snapshot_id: String, s: Shard) -> ShardR
         hasher.add(&batch_hash);
         cp.merkle_root = Some(hasher.root());
 
-        if let Err(e) = cp.save(&cfg.checkpoint_dir) {
+        if migration.is_none()
+            && let Err(e) = cp.save(&cfg.checkpoint_dir)
+        {
             return ShardResult {
                 shard: s,
                 rows_migrated: cp.rows_migrated,
@@ -351,11 +403,16 @@ async fn migrate_one_shard(cfg: Config, snapshot_id: String, s: Shard) -> ShardR
                 cp.rows_migrated
             );
         }
+        if batch_end == s.end_block {
+            break;
+        }
         resume_block = batch_end + 1;
     }
 
     cp.status = STATUS_COMPLETE.to_string();
-    if let Err(e) = cp.save(&cfg.checkpoint_dir) {
+    if migration.is_none()
+        && let Err(e) = cp.save(&cfg.checkpoint_dir)
+    {
         return ShardResult {
             shard: s,
             rows_migrated: cp.rows_migrated,
@@ -369,6 +426,49 @@ async fn migrate_one_shard(cfg: Config, snapshot_id: String, s: Shard) -> ShardR
         shard: s,
         rows_migrated: cp.rows_migrated,
         error: None,
+    }
+}
+
+async fn copy_with_receipt(
+    source: &Client,
+    target: &mut Client,
+    shard: &Shard,
+    columns: &[String],
+    range: RangeInclusive<u32>,
+    migration: &Migration,
+) -> Result<(i64, String), Box<dyn std::error::Error + Send + Sync>> {
+    let tx = target
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await?;
+    // Wait for durable local WAL even if the target role defaults to async commit.
+    tx.batch_execute("SET LOCAL synchronous_commit = on")
+        .await?;
+    match migration.claim(&tx, shard, &range).await? {
+        Claim::Committed { rows, hash } => {
+            tx.rollback().await?;
+            Ok((rows, hash))
+        }
+        Claim::New => {
+            let (rows, hash) = copy_batch(
+                source,
+                tx.client(),
+                &shard.schema,
+                &shard.table,
+                columns,
+                *range.start(),
+                *range.end(),
+            )
+            .await?;
+            migration.finish(&tx, shard, &range, rows, &hash).await?;
+            #[cfg(feature = "physical-chaos")]
+            crate::wal::capture::barrier("migration_before_commit")?;
+            tx.commit().await?;
+            #[cfg(feature = "physical-chaos")]
+            crate::wal::capture::barrier("migration_after_commit")?;
+            Ok((rows, hash))
+        }
     }
 }
 
