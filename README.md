@@ -146,7 +146,7 @@ git checkout go-prototype
 ### Prerequisites
 
 - Docker + Docker Compose
-- Rust 1.88+ (Edition 2024)
+- Current stable Rust and Cargo
 - `psql`, `pg_isready`, `curl` (for dataset setup; `pg_restore` and `pg_dump`
   run inside the PostgreSQL source container)
 - `make`
@@ -300,6 +300,26 @@ pg-stream/
 - **Merkle Verification** - tree construction, BatchHasher, planned target-side verification
 
 
+## CLI and Make reference
+
+Run the commands directly with `pg-stream <command>`, or use the equivalent
+Make target from the repository root. Make runs the CLI from the checkout via
+Cargo. Set `PG_STREAM_BIN=/path/to/pg-stream` to use an existing binary.
+Run `make help` for the target list or `pg-stream <command> --help` for CLI flags.
+
+| CLI command | Make target | Purpose |
+| --- | --- | --- |
+| `migrate` | `make migrate` | Copy rows to a running target and resume from transactional batch receipts. |
+| `verify` | `make verify` | Compare source and target row counts and checksums. |
+| `wal-stream` | `make wal-stream` | Capture physical WAL and resume from a durable LSN. |
+| `wal-export` | `make wal-export` | Export a complete segment-aligned WAL range. |
+| `backup-stream` | `make backup-stream` | Stream a base backup into a new archive directory. |
+| `backup-job` | `make backup-job` | Acquire a base backup and archive the WAL required to recover it. |
+| `backup-transfer` | `make backup-transfer` | Transfer a completed archive through a resumable journal. This command is experimental. |
+
+The previous `migrate-rust`, `verify-rust`, and `wal-stream-rust` targets are
+available as aliases.
+
 ## Resume a direct database migration
 
 `pg-stream migrate` streams rows into a running target and commits each batch
@@ -315,6 +335,58 @@ cannot continue using the previous process's PostgreSQL snapshot. Retain the
 target tables and receipts while a migration can still resume. The receipt
 prevents a committed batch from being applied twice.
 
+```sh
+pg-stream migrate --source "$SOURCE_DSN" --target "$TARGET_DSN" --schema public \
+  --shards 10 --workers 4 --batch-blocks 100 --checkpoint-dir ./checkpoints/copy-001
+pg-stream verify --source "$SOURCE_DSN" --target "$TARGET_DSN" --schema public
+
+make migrate SOURCE_DSN="$SOURCE_DSN" TARGET_DSN="$TARGET_DSN" \
+  SCHEMA=public SHARDS=10 WORKERS=4 BATCH_BLOCKS=100 CHECKPOINT_DIR=./checkpoints/copy-001
+make verify SOURCE_DSN="$SOURCE_DSN" TARGET_DSN="$TARGET_DSN" SCHEMA=public
+```
+
+Set `MIGRATION_ID` in Make to pass an explicit `--migration-id`. Reuse the same
+settings and ID or checkpoint directory on restart. Without DSN overrides,
+Make uses the local Compose `dvdrental` databases for migration and verification.
+
+### Stream a base backup
+
+`backup-stream` uses `pg_basebackup` from `PATH` and writes `base.tar` and its
+backup manifest into a new directory. Provide a replication role and use
+libpq authentication settings such as `PGPASSFILE`. For recovery, retain the
+required WAL separately or use the coordinated backup job below.
+
+```sh
+pg-stream backup-stream --host db.example.com --port 5432 --user backup \
+  --output-dir ./backups/base-001
+make backup-stream BACKUP_HOST=db.example.com BACKUP_PORT=5432 \
+  BACKUP_USER=backup BACKUP_OUTPUT_DIR=./backups/base-001
+```
+
+If acquisition is interrupted, rerun the backup from the beginning. Add
+`--fast-checkpoint` or `BACKUP_FAST_CHECKPOINT=1` to request a fast checkpoint.
+
+### Transfer a completed backup archive
+
+The experimental `backup-transfer` command journals the bytes of an immutable
+archive. Keep the original file unchanged until the transfer completes. Use
+the same source, state directory, and output when resuming.
+
+```sh
+pg-stream backup-transfer --source ./backups/base-001/base.tar \
+  --state-dir ./checkpoints/transfer-001 --output ./base-copy.tar
+pg-stream backup-transfer --source ./backups/base-001/base.tar \
+  --state-dir ./checkpoints/transfer-001 --output ./base-copy.tar --resume
+
+make backup-transfer BACKUP_SOURCE=./backups/base-001/base.tar \
+  BACKUP_STATE_DIR=./checkpoints/transfer-001 BACKUP_OUTPUT=./base-copy.tar
+make backup-transfer BACKUP_SOURCE=./backups/base-001/base.tar \
+  BACKUP_STATE_DIR=./checkpoints/transfer-001 BACKUP_OUTPUT=./base-copy.tar BACKUP_RESUME=1
+```
+
+Keep the original backup manifest and any separate tablespace archives with
+the transferred artifact for verification and recovery.
+
 ## Run a coordinated backup job
 
 `backup-job` starts the physical WAL receiver before acquiring the base backup.
@@ -325,6 +397,10 @@ in bytes. Use the same settings and output directory to restart a failed job.
 ```sh
 pg-stream backup-job --host db.example.com --user backup --slot backup_job \
   --start-lsn 0/02000000 --segment-size 16777216 --output-dir ./backups/backup-001
+
+make backup-job BACKUP_HOST=db.example.com BACKUP_PORT=5432 BACKUP_USER=backup \
+  WAL_SLOT=backup_job WAL_START_LSN=0/02000000 WAL_SEGMENT_SIZE=16777216 \
+  BACKUP_OUTPUT_DIR=./backups/backup-001
 ```
 
 The output directory holds the completed backup in `base/`, the capture journal
@@ -337,7 +413,7 @@ restarts an incomplete acquisition. WAL capture resumes from the last durable
 source position. The job supports a single timeline and may wait for the last
 required segment to finish. [PostgreSQL backup manifest WAL ranges](https://www.postgresql.org/docs/18/backup-manifest-wal-ranges.html)
 
-## Physical WAL recovery tests
+## Capture and export physical WAL
 
 The CLI's `wal-stream` command captures raw PostgreSQL WAL from a precreated
 physical replication slot into a local `wal-rs` journal. Use `--start-lsn`
@@ -345,6 +421,21 @@ for a new journal and `--resume` with the same source, slot, and
 `--state-dir` for a restart. Use `--until-lsn` for a bounded capture.
 Resume validates the source system identifier and timeline before streaming,
 and feedback advances only when the corresponding contiguous bytes are durable.
+
+```sh
+pg-stream wal-stream --source "$SOURCE_DSN" --slot pg_stream_physical \
+  --state-dir ./checkpoints/physical-wal --start-lsn 0/02000000
+pg-stream wal-stream --source "$SOURCE_DSN" --slot pg_stream_physical \
+  --state-dir ./checkpoints/physical-wal --resume
+
+make wal-stream SOURCE_DSN="$SOURCE_DSN" WAL_SLOT=pg_stream_physical \
+  WAL_STATE_DIR=./checkpoints/physical-wal WAL_START_LSN=0/02000000
+make wal-stream SOURCE_DSN="$SOURCE_DSN" WAL_SLOT=pg_stream_physical \
+  WAL_STATE_DIR=./checkpoints/physical-wal WAL_RESUME=1
+```
+
+Use `--until-lsn` or `WAL_UNTIL_LSN` to stop at a specific LSN. The examples
+assume the source slot retains the requested start position.
 
 Use `wal-export` to turn a durable, segment-aligned range into a PostgreSQL
 archive. Set `--segment-size` to the source's `wal_segment_size` in bytes.
@@ -354,6 +445,9 @@ The output directory must be new, and `--until-lsn` is exclusive.
 pg-stream wal-export --state-dir ./checkpoints/physical-wal \
   --output-dir ./wal-archive --segment-size 16777216 \
   --start-lsn 0/02000000 --until-lsn 0/04000000
+
+make wal-export WAL_STATE_DIR=./checkpoints/physical-wal WAL_OUTPUT_DIR=./wal-archive \
+  WAL_SEGMENT_SIZE=16777216 WAL_START_LSN=0/02000000 WAL_UNTIL_LSN=0/04000000
 ```
 
 Use the archive with a compatible base backup of the same PostgreSQL cluster
@@ -362,7 +456,16 @@ PostgreSQL's `restore_command`, `recovery_target_lsn`, and `recovery.signal`
 on the backup copy. PostgreSQL performs recovery. The capture and export
 commands cover one timeline. [PostgreSQL archive recovery](https://www.postgresql.org/docs/18/continuous-archiving.html)
 
-Run the chaos campaign on Linux with PostgreSQL tools on `PATH`:
+## Physical WAL recovery tests
+
+Run the disposable PostgreSQL campaign on Linux with PostgreSQL tools on
+`PATH` and Python installed:
+
+```sh
+make test-recovery
+```
+
+The equivalent Cargo and Python commands are:
 
 ```sh
 cargo build --locked --manifest-path rust/Cargo.toml -p pg-stream-cli --features physical-chaos
@@ -388,6 +491,9 @@ through the fault harness TCP proxy, pass a second binary path:
 cargo build --locked --manifest-path ../../fault-harness/Cargo.toml --example tcp_proxy
 python3 test/test-physical-resume.py rust/target/debug/pg-stream \
   ../../fault-harness/target/debug/examples/tcp_proxy
+
+# With Make, pass the already built proxy binary.
+make test-recovery FAULT_PROXY=../../fault-harness/target/debug/examples/tcp_proxy
 ```
 
 ---

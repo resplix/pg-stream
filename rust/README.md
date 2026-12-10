@@ -32,6 +32,9 @@ replication slot. Verify slot access and retention limits on the source.
 
 ## Build and test
 
+See the [root CLI and Make reference](../README.md#cli-and-make-reference) for
+migration, WAL capture and export, and backup command examples.
+
 Requires a Rust toolchain and PostgreSQL for commands that connect to a
 database.
 
