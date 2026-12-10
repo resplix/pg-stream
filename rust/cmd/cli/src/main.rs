@@ -71,6 +71,18 @@ enum Commands {
         #[arg(long, help = "Exclusive segment boundary to stop exporting")]
         until_lsn: String,
     },
+    /// Transfer an immutable base-backup archive through a resumable journal.
+    #[command(hide = true)]
+    BackupTransfer {
+        #[arg(long)]
+        source: std::path::PathBuf,
+        #[arg(long)]
+        state_dir: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+        #[arg(long)]
+        resume: bool,
+    },
     /// Compare row counts and checksums between source and target
     Verify {
         #[arg(long, help = "source PostgreSQL DSN (required)")]
@@ -178,6 +190,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 pg_walstream::types::parse_lsn(&until_lsn)?,
             )?;
             println!("segments_exported={count}");
+        }
+        Commands::BackupTransfer {
+            source,
+            state_dir,
+            output,
+            resume,
+        } => {
+            let bytes =
+                pg_stream_core::wal::backup::transfer_backup(&source, &state_dir, &output, resume)?;
+            println!("backup_bytes={bytes}");
         }
         Commands::Verify {
             source,
