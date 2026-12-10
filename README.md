@@ -335,9 +335,15 @@ python3 test/test-physical-resume.py rust/target/debug/pg-stream
 The test disconnects the receiver from disposable PostgreSQL and kills it at
 two barriers, one before journal sync and one after sync but before feedback.
 It compares the recovered bytes to the original WAL across a segment boundary.
-It also takes a base backup without bundled WAL, stops the source, and verifies
-that PostgreSQL restores from the exported archive to the selected LSN. Rows
-committed after that target are absent from the restored database.
+It takes a base backup without bundled WAL and packages it as an immutable
+archive. The test kills the experimental `backup-transfer` command before
+and after a chunk sync, resumes the transfer from its `wal-rs` journal, and
+verifies the completed archive byte for byte. It then stops the source and
+checks that PostgreSQL restores the transferred backup from exported WAL to
+the selected LSN. Rows committed after the target are absent.
+
+`backup-transfer` resumes transfer of a completed, immutable backup artifact.
+An interrupted live `pg_basebackup` session still has to be rerun.
 The test-only feature enables those barriers. To inject the initial disconnect
 through the fault harness TCP proxy, pass a second binary path:
 
