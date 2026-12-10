@@ -81,27 +81,6 @@ trap - EXIT
 
 info "dvdrental loaded into pg-source."
 
-# ─── Create publication for WAL streaming tests ──────────────────────────────
-info "Creating publication dvdrental_pub on pg-source..."
-PUBLICATION_EXISTS=$(PGPASSWORD="$SOURCE_PASS" psql \
-  -h "$SOURCE_HOST" \
-  -p "$SOURCE_PORT" \
-  -U "$SOURCE_USER" \
-  -d "$SOURCE_DB" \
-  -X -v ON_ERROR_STOP=1 -tAq \
-  -c "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname='dvdrental_pub');")
-if [[ "$PUBLICATION_EXISTS" == "t" ]]; then
-  info "Publication already exists, reusing it."
-else
-  PGPASSWORD="$SOURCE_PASS" psql \
-    -h "$SOURCE_HOST" \
-    -p "$SOURCE_PORT" \
-    -U "$SOURCE_USER" \
-    -d "$SOURCE_DB" \
-    -X -v ON_ERROR_STOP=1 \
-    -c "CREATE PUBLICATION dvdrental_pub FOR ALL TABLES;"
-fi
-
 # ─── Mirror schema on pg-target ──────────────────────────────────────────────
 TARGET_HOST="${SOURCE_HOST}"
 TARGET_PORT="5433"
