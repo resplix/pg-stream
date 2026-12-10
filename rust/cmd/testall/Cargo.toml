@@ -13,3 +13,4 @@ clap = { workspace = true }
 tokio-postgres = { workspace = true }
 anyhow = { workspace = true }
 libc = "0.2"
+tempfile = "3"

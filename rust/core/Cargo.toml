@@ -3,16 +3,17 @@ name = "pg-stream-core"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+physical-chaos = []
+
 [dependencies]
 tokio = { workspace = true }
 tokio-postgres = { workspace = true }
-pgwire-replication = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
 hex = { workspace = true }
-sha2 = { workspace = true }
 futures = { workspace = true }
 postgres-types = { workspace = true }
 byteorder = { workspace = true }
@@ -21,3 +22,7 @@ chrono = { workspace = true }
 md-5 = { workspace = true }
 pg_walstream = { workspace = true }
 blake3 = { workspace = true }
+wal_rs = { package = "resplix-wal-rs", version = "=0.1.0" }
+
+[dev-dependencies]
+tempfile = "3"
