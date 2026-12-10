@@ -1,13 +1,13 @@
 # Makefile
 
-.PHONY: help test-all test-t0 test-t1 test-t2 test-t3 test-t4 clean dataset db-start db-stop db-reset build verify wal-stream sql-count sql-verify-all sql-verify-dvdrental sql-verify-pgbench sql-verify-imdb sql-verify-tpch
+.PHONY: help test-all test-t0 test-t1 test-t2 test-t3 test-t4 clean dataset db-start db-stop db-reset build verify wal-stream-rust sql-count sql-verify-all sql-verify-dvdrental sql-verify-pgbench sql-verify-imdb sql-verify-tpch
 
 help:
 	@echo "Available commands:"
 	@echo "  make test-all          - Run all test phases (T0-T4)"
 	@echo "  make test-t0           - T0: dvdrental (current baseline)"
 	@echo "  make test-t1           - T1: pgbench scale 10"
-	@echo "  make test-t2           - T2: pgbench + live workload (CDC)"
+	@echo "  make test-t2           - T2: pgbench workload + physical WAL capture"
 	@echo "  make test-t3           - T3: IMDB"
 	@echo "  make test-t4           - T4: TPC-H scale 1"
 	@echo "  make db-start          - Start all PostgreSQL containers"
@@ -79,10 +79,17 @@ migrate-rust:
 		--shards 10
 
 wal-stream-rust:
+	@case "$(WAL_RESUME)" in \
+		1) set -- --resume ;; \
+		*) test -n "$(WAL_START_LSN)" || { echo 'Set WAL_START_LSN for a new capture or WAL_RESUME=1 for an existing capture.' >&2; exit 2; }; \
+		   set -- --start-lsn "$(WAL_START_LSN)" ;; \
+	esac; \
 	cargo run --manifest-path rust/Cargo.toml --bin pg-stream -- wal-stream \
-		--source "postgres://postgres:test@localhost:5432/dvdrental" \
-		--publication dvdrental_pub \
-		--slot pg_stream_slot
+		--source "$(SOURCE_DSN)" --slot "$(WAL_SLOT)" --state-dir "$(WAL_STATE_DIR)" "$$@"
+
+SOURCE_DSN ?= postgres://postgres:test@localhost:5432/postgres
+WAL_SLOT ?= pg_stream_physical
+WAL_STATE_DIR ?= ./checkpoints/physical-wal
 
 
 # Visual SQL verification: side-by-side source vs target row counts for ALL tables
