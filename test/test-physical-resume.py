@@ -148,6 +148,22 @@ def transfer_base_backup(cli, work, backup, env):
     relay_args = [cli, "backup-transfer", "--mode", "relay", "--source", str(source),
                   "--state-dir", str(work / "relay"), "--destination-state-dir", str(work / "destination"),
                   "--output", str(relayed), "--relay-max-bytes", "2097232", "--destination-max-bytes", "2097232"]
+    destination = work / "destination"
+    for phase, expected_output in (("relay_after_receive", 0), ("relay_after_restore_write", chunk_size)):
+        options = dict(env=dict(env, PG_STREAM_CHAOS_BARRIER=phase), stdin=subprocess.PIPE,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with child(*relay_args, **options) as worker:
+            wait_for_barrier(worker, phase)
+            worker.kill()
+            worker.communicate(timeout=5)
+            assert worker.returncode == -signal.SIGKILL
+            received = struct.unpack_from("<Q", (destination / "chunks" / "MANIFEST").read_bytes(), 8)[0]
+            restored_position = struct.unpack_from("<Q", (destination / "RESTORE").read_bytes(), 8)[0]
+            assert received >= chunk_size and restored_position == 0
+            assert relayed.stat().st_size == expected_output
+            for spool in (work / "relay", destination):
+                assert sum(path.stat().st_size for path in (spool / "chunks").glob("seg-*.wal")) <= 2097232
+
     assert run(*relay_args, env=env, seconds=90) == result
     assert run(*relay_args, env=env, seconds=45) == result
     with source.open("rb") as original, relayed.open("rb") as transferred:
@@ -160,7 +176,7 @@ def transfer_base_backup(cli, work, backup, env):
     run("pg_verifybackup", "--no-parse-wal", str(restored), seconds=30)
     assert not any(len(path.name) == 24 and path.is_file() for path in (restored / "pg_wal").iterdir())
     print(f"Resumed base-backup transfer through both crash barriers; {source.stat().st_size} bytes match")
-    print("Verified bounded relay transfer and reused its restore file for PostgreSQL recovery")
+    print("Resumed relay after both process kills and reused its restore file for PostgreSQL recovery")
     return restored
 
 
