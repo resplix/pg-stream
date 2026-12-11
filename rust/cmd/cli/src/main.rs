@@ -1,6 +1,9 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(feature = "physical-chaos")]
+mod relay_chaos;
+
 #[derive(Parser)]
 #[command(
     name = "pg-stream",
@@ -323,7 +326,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         ..defaults
                     };
                     tokio::task::spawn_blocking(move || {
-                        let mut sink = resplix_backup_relay::RestoreFile::open(&output)?;
+                        let sink = resplix_backup_relay::RestoreFile::open(&output)?;
+                        #[cfg(feature = "physical-chaos")]
+                        let mut sink = relay_chaos::CrashSink(sink);
+                        #[cfg(not(feature = "physical-chaos"))]
+                        let mut sink = sink;
                         resplix_backup_relay::relay_backup(
                             &source,
                             &state_dir,
