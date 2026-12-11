@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -108,8 +108,7 @@ enum Commands {
         #[arg(long)]
         fast_checkpoint: bool,
     },
-    /// Transfer an immutable base-backup archive through a resumable journal.
-    #[command(hide = true)]
+    /// Transfer an immutable base-backup archive with crash recovery.
     BackupTransfer {
         #[arg(long)]
         source: std::path::PathBuf,
@@ -119,6 +118,21 @@ enum Commands {
         output: std::path::PathBuf,
         #[arg(long)]
         resume: bool,
+        /// Archive keeps the full transfer journal. Relay bounds both spools.
+        #[arg(long, value_enum, default_value = "archive")]
+        mode: BackupTransferMode,
+        /// State directory for the destination spool in relay mode
+        #[arg(long, required_if_eq("mode", "relay"))]
+        destination_state_dir: Option<std::path::PathBuf>,
+        /// Encoded byte limit for the source-side WAL spool
+        #[arg(long, requires = "destination_state_dir")]
+        relay_max_bytes: Option<u64>,
+        /// Encoded byte limit for the destination spool
+        #[arg(long, requires = "destination_state_dir")]
+        destination_max_bytes: Option<u64>,
+        /// Minimum free filesystem space to reserve at each spool
+        #[arg(long, requires = "destination_state_dir")]
+        minimum_free_bytes: Option<u64>,
     },
     /// Compare row counts and checksums between source and target
     Verify {
@@ -129,6 +143,12 @@ enum Commands {
         #[arg(long, default_value = "public", help = "schema to verify")]
         schema: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackupTransferMode {
+    Archive,
+    Relay,
 }
 
 #[tokio::main]
@@ -275,9 +295,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             state_dir,
             output,
             resume,
+            mode,
+            destination_state_dir,
+            relay_max_bytes,
+            destination_max_bytes,
+            minimum_free_bytes,
         } => {
-            let bytes =
-                pg_stream_core::wal::backup::transfer_backup(&source, &state_dir, &output, resume)?;
+            let bytes = match mode {
+                BackupTransferMode::Archive => {
+                    if destination_state_dir.is_some() {
+                        return Err("--destination-state-dir is available in relay mode".into());
+                    }
+                    pg_stream_core::wal::backup::transfer_backup(
+                        &source, &state_dir, &output, resume,
+                    )?
+                }
+                BackupTransferMode::Relay => {
+                    let destination = destination_state_dir
+                        .ok_or("relay mode requires --destination-state-dir")?;
+                    let defaults = resplix_backup_relay::Config::default();
+                    let config = resplix_backup_relay::Config {
+                        relay_bytes: relay_max_bytes.unwrap_or(defaults.relay_bytes),
+                        destination_bytes: destination_max_bytes
+                            .unwrap_or(defaults.destination_bytes),
+                        minimum_free_bytes: minimum_free_bytes
+                            .unwrap_or(defaults.minimum_free_bytes),
+                        ..defaults
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        let mut sink = resplix_backup_relay::RestoreFile::open(&output)?;
+                        resplix_backup_relay::relay_backup(
+                            &source,
+                            &state_dir,
+                            &destination,
+                            config,
+                            &mut sink,
+                        )
+                    })
+                    .await??
+                    .bytes
+                }
+            };
             println!("backup_bytes={bytes}");
         }
         Commands::Verify {

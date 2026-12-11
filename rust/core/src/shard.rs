@@ -1,8 +1,8 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 
 use crate::ctid::Ctid;
 
@@ -40,7 +40,13 @@ impl fmt::Display for Shard {
 }
 
 /// Splits the block range [min_block, max_block] into at most `n` shards.
-pub fn plan(schema: &str, table: &str, min_block: u32, mut max_block: u32, mut n: usize) -> Vec<Shard> {
+pub fn plan(
+    schema: &str,
+    table: &str,
+    min_block: u32,
+    mut max_block: u32,
+    mut n: usize,
+) -> Vec<Shard> {
     if n < 1 {
         n = 1;
     }
@@ -108,7 +114,12 @@ impl Checkpoint {
         }
     }
 
-    pub fn checkpoint_path(dir: impl AsRef<Path>, schema: &str, table: &str, shard_id: usize) -> PathBuf {
+    pub fn checkpoint_path(
+        dir: impl AsRef<Path>,
+        schema: &str,
+        table: &str,
+        shard_id: usize,
+    ) -> PathBuf {
         dir.as_ref()
             .join(schema)
             .join(table)
@@ -130,7 +141,10 @@ impl Checkpoint {
         Ok(Some(cp))
     }
 
-    pub fn save(&mut self, dir: impl AsRef<Path>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub fn save(
+        &mut self,
+        dir: impl AsRef<Path>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let p = Self::checkpoint_path(dir, &self.schema, &self.table, self.shard_id);
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;

@@ -158,9 +158,7 @@ pub async fn server_version(
 }
 
 /// Returns the compile-time block size in bytes (usually 8192).
-pub async fn block_size(
-    client: &Client,
-) -> Result<i32, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn block_size(client: &Client) -> Result<i32, Box<dyn std::error::Error + Send + Sync>> {
     let row = client
         .query_one("SELECT current_setting('block_size')::int", &[])
         .await?;
