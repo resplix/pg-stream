@@ -388,6 +388,22 @@ make backup-transfer BACKUP_SOURCE=./backups/base-001/base.tar \
 Keep the original backup manifest and any separate tablespace archives with
 the transferred artifact for verification and recovery.
 
+### Relay mode
+
+Use `--mode relay` to transfer a completed backup through two bounded WAL spools. A background worker writes the verified restore file on the target filesystem. Keep the source immutable and rerun the same command with the same paths after an interruption. Use the restore file after the command succeeds.
+
+```sh
+pg-stream backup-transfer --mode relay --source ./backups/base-001/base.tar \
+  --state-dir ./checkpoints/relay-001 \
+  --destination-state-dir /restore/state/001 --output /restore/base-001.tar
+
+make backup-relay BACKUP_SOURCE=./backups/base-001/base.tar \
+  BACKUP_RELAY_STATE_DIR=./checkpoints/relay-001 \
+  BACKUP_DESTINATION_STATE_DIR=/restore/state/001 BACKUP_OUTPUT=/restore/base-001.tar
+```
+
+The relay and destination directories can be on separate mounted filesystems accessible to the CLI. Each spool defaults to 64 MiB and can be set with `--relay-max-bytes` and `--destination-max-bytes`. Use `--minimum-free-bytes` to change the 32 MiB filesystem reserve. The target still needs room for the restored backup. Use PostgreSQL's restore procedure after transfer completes.
+
 ## Run a coordinated backup job
 
 `backup-job` starts the physical WAL receiver before acquiring the base backup.
