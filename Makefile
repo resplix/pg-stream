@@ -188,9 +188,9 @@ backup-relay:
 
 test-recovery:
 	cargo build --locked --manifest-path rust/Cargo.toml --target-dir rust/target -p pg-stream-cli --features physical-chaos
-	@set -- rust/target/debug/pg-stream; \
-	if [ -n "$$FAULT_PROXY" ]; then set -- "$$@" "$$FAULT_PROXY"; fi; \
-	python3 test/test-physical-resume.py "$$@"
+	cargo build --locked --manifest-path rust/Cargo.toml --target-dir rust/target -p pg-stream-tests --example recovery_fault_proxy
+	python3 test/test-physical-resume.py rust/target/debug/pg-stream \
+		"$${FAULT_PROXY:-rust/target/debug/examples/recovery_fault_proxy}"
 
 
 # Visual SQL verification: side-by-side source vs target row counts for ALL tables
