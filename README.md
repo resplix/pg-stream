@@ -486,7 +486,8 @@ The equivalent Cargo and Python commands are:
 
 ```sh
 cargo build --locked --manifest-path rust/Cargo.toml -p pg-stream-cli --features physical-chaos
-python3 test/test-physical-resume.py rust/target/debug/pg-stream
+cargo build --locked --manifest-path rust/Cargo.toml -p pg-stream-tests --example recovery_fault_proxy
+python3 test/test-physical-resume.py rust/target/debug/pg-stream rust/target/debug/examples/recovery_fault_proxy
 ```
 
 The test disconnects the receiver from disposable PostgreSQL and kills it at
@@ -501,16 +502,10 @@ the selected LSN. Rows committed after the target are absent.
 
 `backup-transfer` resumes transfer of a completed, immutable backup artifact.
 An interrupted live `pg_basebackup` session still has to be rerun.
-The test-only feature enables those barriers. To inject the initial disconnect
-through the fault harness TCP proxy, pass a second binary path:
+The test-only feature enables those barriers. `make test-recovery` also builds the TCP proxy helper from the pinned `fault-harness` test dependency. A standalone checkout can build it with Cargo and network access. Set `FAULT_PROXY` to an absolute path to use a different compatible proxy executable.
 
 ```sh
-cargo build --locked --manifest-path ../../fault-harness/Cargo.toml --example tcp_proxy
-python3 test/test-physical-resume.py rust/target/debug/pg-stream \
-  ../../fault-harness/target/debug/examples/tcp_proxy
-
-# With Make, pass the already built proxy binary.
-make test-recovery FAULT_PROXY=../../fault-harness/target/debug/examples/tcp_proxy
+make test-recovery FAULT_PROXY=/path/to/tcp_proxy
 ```
 
 ---
