@@ -495,7 +495,7 @@ It compares the recovered bytes to the original WAL across a segment boundary.
 It takes a base backup without bundled WAL and packages it as an immutable
 archive. The test kills the experimental `backup-transfer` command before
 and after a chunk sync, resumes the transfer from its `wal-rs` journal, and
-verifies the completed archive byte for byte. It then stops the source and
+verifies the completed archive byte for byte. In relay mode it kills the CLI after the destination spool commits and after the worker syncs the restore file. It resumes the transfer and verifies both spool limits. It then stops the source and
 checks that PostgreSQL restores the transferred backup from exported WAL to
 the selected LSN. Rows committed after the target are absent.
 
