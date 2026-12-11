@@ -1,6 +1,6 @@
 # Makefile
 
-.PHONY: help test-all test-t0 test-t1 test-t2 test-t3 test-t4 clean dataset db-start db-stop db-reset build build-rust migrate migrate-rust verify verify-rust wal-stream wal-stream-rust wal-export backup-stream backup-job backup-transfer test-recovery sql-count sql-verify-all sql-verify-dvdrental sql-verify-pgbench sql-verify-imdb sql-verify-tpch
+.PHONY: help test-all test-t0 test-t1 test-t2 test-t3 test-t4 clean dataset db-start db-stop db-reset build build-rust migrate migrate-rust verify verify-rust wal-stream wal-stream-rust wal-export backup-stream backup-job backup-transfer backup-relay test-recovery sql-count sql-verify-all sql-verify-dvdrental sql-verify-pgbench sql-verify-imdb sql-verify-tpch
 
 help:
 	@echo "Available commands:"
@@ -22,6 +22,7 @@ help:
 	@echo "  make backup-stream     - Stream a base backup into a new directory"
 	@echo "  make backup-job        - Acquire a base backup and its required WAL"
 	@echo "  make backup-transfer   - Transfer a saved backup file (BACKUP_RESUME=1 to restart)"
+	@echo "  make backup-relay      - Transfer a saved backup through bounded WAL spools"
 	@echo "  make test-recovery     - Run the disposable PostgreSQL recovery campaign"
 	@echo "  make sql-verify-all    - Side-by-side SQL row count: ALL tables"
 	@echo "  make sql-verify-dvdrental  - SQL verify dvdrental tables only"
@@ -106,12 +107,15 @@ BACKUP_SOURCE ?=
 BACKUP_STATE_DIR ?= ./checkpoints/base-backup-transfer
 BACKUP_OUTPUT ?=
 BACKUP_RESUME ?= 0
+BACKUP_RELAY_STATE_DIR ?= ./checkpoints/base-backup-relay
+BACKUP_DESTINATION_STATE_DIR ?= ./checkpoints/base-backup-destination
 FAULT_PROXY ?=
 
 export PG_STREAM_BIN SOURCE_DSN TARGET_DSN SCHEMA SHARDS WORKERS BATCH_BLOCKS CHECKPOINT_DIR MIGRATION_ID
 export WAL_SLOT WAL_STATE_DIR WAL_START_LSN WAL_UNTIL_LSN WAL_SEGMENT_SIZE WAL_OUTPUT_DIR WAL_RESUME
 export BACKUP_HOST BACKUP_PORT BACKUP_USER BACKUP_OUTPUT_DIR BACKUP_FAST_CHECKPOINT
 export BACKUP_SOURCE BACKUP_STATE_DIR BACKUP_OUTPUT BACKUP_RESUME FAULT_PROXY
+export BACKUP_RELAY_STATE_DIR BACKUP_DESTINATION_STATE_DIR
 
 verify-rust:
 	@$(PG_STREAM) verify \
@@ -174,6 +178,13 @@ backup-transfer:
 		*) echo 'BACKUP_RESUME must be 0 or 1.' >&2; exit 2 ;; esac; \
 	$(PG_STREAM) backup-transfer --source "$$BACKUP_SOURCE" \
 		--state-dir "$$BACKUP_STATE_DIR" --output "$$BACKUP_OUTPUT" "$$@"
+
+backup-relay:
+	@: "$${BACKUP_SOURCE:?Set BACKUP_SOURCE to a completed backup file}" \
+		"$${BACKUP_OUTPUT:?Set BACKUP_OUTPUT to the restore file}"; \
+	$(PG_STREAM) backup-transfer --mode relay --source "$$BACKUP_SOURCE" \
+		--state-dir "$$BACKUP_RELAY_STATE_DIR" --destination-state-dir "$$BACKUP_DESTINATION_STATE_DIR" \
+		--output "$$BACKUP_OUTPUT"
 
 test-recovery:
 	cargo build --locked --manifest-path rust/Cargo.toml --target-dir rust/target -p pg-stream-cli --features physical-chaos
