@@ -144,13 +144,23 @@ def transfer_base_backup(cli, work, backup, env):
     with source.open("rb") as original, output.open("rb") as transferred:
         assert hashlib.file_digest(original, "sha256").digest() == hashlib.file_digest(
             transferred, "sha256").digest()
+    relayed = work / "relayed-base.tar"
+    relay_args = [cli, "backup-transfer", "--mode", "relay", "--source", str(source),
+                  "--state-dir", str(work / "relay"), "--destination-state-dir", str(work / "destination"),
+                  "--output", str(relayed), "--relay-max-bytes", "2097232", "--destination-max-bytes", "2097232"]
+    assert run(*relay_args, env=env, seconds=90) == result
+    assert run(*relay_args, env=env, seconds=45) == result
+    with source.open("rb") as original, relayed.open("rb") as transferred:
+        assert hashlib.file_digest(original, "sha256").digest() == hashlib.file_digest(
+            transferred, "sha256").digest()
     restored = work / "transferred-backup"
     restored.mkdir(mode=0o700)
-    run("tar", "-xf", str(output), "-C", str(restored), seconds=30)
+    run("tar", "-xf", str(relayed), "-C", str(restored), seconds=30)
     shutil.copyfile(backup / "backup_manifest", restored / "backup_manifest")
     run("pg_verifybackup", "--no-parse-wal", str(restored), seconds=30)
     assert not any(len(path.name) == 24 and path.is_file() for path in (restored / "pg_wal").iterdir())
     print(f"Resumed base-backup transfer through both crash barriers; {source.stat().st_size} bytes match")
+    print("Verified bounded relay transfer and reused its restore file for PostgreSQL recovery")
     return restored
 
 
