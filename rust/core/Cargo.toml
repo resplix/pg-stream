@@ -26,5 +26,5 @@ chrono = { workspace = true }
 md-5 = { workspace = true }
 pg_walstream = { workspace = true }
 blake3 = { workspace = true }
-wal_rs = { package = "resplix-wal-rs", version = "=0.1.0" }
+wal_rs = { package = "resplix-wal-rs", version = "=0.2.0" }
 tempfile = "3"
