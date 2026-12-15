@@ -5,15 +5,15 @@
 help:
 	@echo "Available commands:"
 	@echo "  make test-all          - Run all test phases (T0-T4)"
-	@echo "  make test-t0           - T0: dvdrental (current baseline)"
+	@echo "  make test-t0           - T0: Embedded chaotic commerce ledger (4MB)"
 	@echo "  make test-t1           - T1: pgbench scale 10"
 	@echo "  make test-t2           - T2: pgbench workload + physical WAL capture"
-	@echo "  make test-t3           - T3: IMDB"
-	@echo "  make test-t4           - T4: TPC-H scale 1"
+	@echo "  make test-t3           - T3: Wide-blob / TOAST overflow profile (32MB)"
+	@echo "  make test-t4           - T4: Skewed hot-partition profile (64MB * scale)"
 	@echo "  make db-start          - Start all PostgreSQL containers"
 	@echo "  make db-stop           - Stop all containers"
 	@echo "  make db-reset          - Stop and delete all volumes"
-	@echo "  make dataset           - Download and load the dvdrental dataset"
+	@echo "  make dataset           - Seed embedded chaotic ledger via parallel COPY (SEED_SIZE=16MB)"
 	@echo "  make build-rust             - Build pg-stream binary"
 	@echo "  make migrate           - Copy rows to the target with resumable batch receipts"
 	@echo "  make verify            - Compare source and target row counts and checksums"
@@ -46,8 +46,13 @@ db-reset:
 	docker compose -f docker/docker-compose.yml down -v
 	@echo "All volumes deleted"
 
+SEED_SIZE ?= 16MB
+SEED_PROFILE ?= ledger
+
 dataset:
-	bash test/setup-dvdrental.sh
+	$(PG_STREAM) seed \
+		--target "$${SOURCE_DSN:-postgres://postgres:test@localhost:5432/dvdrental}" \
+		--size "$(SEED_SIZE)" --profile "$(SEED_PROFILE)" --workers "$(WORKERS)" --reset
 
 # Test phases
 test-all: build-rust db-start

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
+use pg_stream_core::dataset::{DatasetProfile, SeedTarget, parse_byte_size, seed_orders_copy};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
@@ -127,15 +128,6 @@ async fn run_child(mut cmd: Command) -> Result<()> {
     Ok(())
 }
 
-fn repository_path(path: &str) -> PathBuf {
-    let local = PathBuf::from(path);
-    if local.exists() {
-        local
-    } else {
-        Path::new("..").join(path)
-    }
-}
-
 fn pg_stream_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("PG_STREAM_BIN").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
@@ -173,13 +165,36 @@ fn docker_exec_with_stdin(container: &str, env_pgpassword: &str) -> Command {
 }
 
 // ============================================
-// T0: dvdrental Setup
+// T0 / T3 / T4: Embedded Chaotic Dataset Setup (parallel COPY)
 // ============================================
 
-async fn setup_dvdrental() -> Result<()> {
-    let mut cmd = Command::new("bash");
-    cmd.arg(repository_path("test/setup-dvdrental.sh"));
-    run_child(cmd).await
+async fn seed_embedded_phase(
+    config: &TestConfig,
+    size_spec: &str,
+    profile: DatasetProfile,
+    seed: u64,
+) -> Result<()> {
+    let target_bytes = parse_byte_size(size_spec).map_err(|err| anyhow!("{err}"))?;
+    let workers = config.workers.max(4) as usize;
+    let stats = seed_orders_copy(
+        &config.source_url(),
+        "public",
+        seed,
+        SeedTarget::Bytes(target_bytes),
+        workers,
+        true,
+        profile,
+    )
+    .await
+    .map_err(|err| anyhow!("seeding embedded dataset failed: {err}"))?;
+    println!(
+        "  Seeded {} rows (~{:.2} MiB) in {:.2}s via {} COPY workers",
+        stats.rows_inserted,
+        stats.approx_bytes as f64 / (1024.0 * 1024.0),
+        stats.elapsed_secs,
+        workers
+    );
+    Ok(())
 }
 
 // ============================================
@@ -438,72 +453,7 @@ async fn run_live_workload(config: &TestConfig, seconds: u32) -> Result<()> {
     run_child(cmd).await
 }
 
-// ============================================
-// T3: IMDB Setup
-// ============================================
-
-async fn setup_imdb(config: &TestConfig) -> Result<()> {
-    let client = connect(&config.source_url()).await?;
-
-    let row = client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'title_basics') \
-             AND EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'name_basics')",
-            &[],
-        )
-        .await?;
-    let tables_exist: bool = row.get(0);
-    if tables_exist {
-        let row = client
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM public.title_basics) \
-                 AND EXISTS (SELECT 1 FROM public.name_basics)",
-                &[],
-            )
-            .await?;
-        let both_have_rows: bool = row.get(0);
-        if both_have_rows {
-            eprintln!("  IMDB tables already contain data, skipping setup");
-            return Ok(());
-        }
-    }
-    drop(client);
-
-    let mut cmd = Command::new("bash");
-    cmd.arg(repository_path("test/setup-imdb.sh"));
-    run_child(cmd).await
-}
-
-// ============================================
-// T4: TPC-H Setup
-// ============================================
-
-async fn setup_tpch(config: &TestConfig, scale: i32) -> Result<()> {
-    let client = connect(&config.source_url()).await?;
-
-    let row = client
-        .query_one(
-            "SELECT EXISTS (SELECT FROM pg_tables WHERE tablename = 'lineitem')",
-            &[],
-        )
-        .await?;
-    let exists: bool = row.get(0);
-    if exists {
-        eprintln!("  TPC-H tables already exist, skipping");
-        return Ok(());
-    }
-
-    let mut cmd = Command::new("bash");
-    cmd.arg(repository_path("test/setup-tpch.sh"))
-        .env("PGPASSWORD", &config.source_password)
-        .env("SOURCE_USER", &config.source_user)
-        .env("SOURCE_HOST", &config.source_host)
-        .env("SOURCE_PORT", config.source_port.to_string())
-        .env("SOURCE_DB", &config.source_db)
-        .env("SCALE", scale.to_string());
-
-    run_child(cmd).await
-}
+// T3/T4 setup uses `seed_embedded_phase` (no external dataset downloads or build scripts).
 
 // ============================================
 // Phase table builder
@@ -525,8 +475,16 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
 
     vec![
         TestPhase {
-            name: "T0: dvdrental (3MB, Complex Types)".into(),
-            setup: Some(Box::new(|| Box::pin(setup_dvdrental()))),
+            name: "T0: Embedded Commerce Ledger (4MB, Complex Types)".into(),
+            setup: Some(Box::new({
+                let c = cfg.clone();
+                move || {
+                    let c = c.clone();
+                    Box::pin(async move {
+                        seed_embedded_phase(&c, "4MB", DatasetProfile::Ledger, 42).await
+                    })
+                }
+            })),
             run: Some(Box::new(move || {
                 let c = c0.clone();
                 Box::pin(async move { run_migration(&c).await })
@@ -566,10 +524,12 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
             verify: None,
         },
         TestPhase {
-            name: "T3: IMDB (Realistic Data)".into(),
+            name: "T3: Wide-Blob / TOAST Overflow Profile (32MB)".into(),
             setup: Some(Box::new(move || {
                 let c = c4.clone();
-                Box::pin(async move { setup_imdb(&c).await })
+                Box::pin(async move {
+                    seed_embedded_phase(&c, "32MB", DatasetProfile::WideBlob, 108).await
+                })
             })),
             run: Some(Box::new(move || {
                 let c = c4b.clone();
@@ -584,13 +544,16 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
             },
         },
         TestPhase {
-            name: format!("T4: TPC-H Scale {} (Complex FKs)", cfg.tpch_scale),
+            name: format!("T4: Skewed Hot-Partition Profile (scale {})", cfg.tpch_scale),
             setup: {
                 let cc = cfg.clone();
-                let s = cfg.tpch_scale;
+                let s = cfg.tpch_scale.max(1) as u64;
                 Some(Box::new(move || {
                     let c = cc.clone();
-                    Box::pin(async move { setup_tpch(&c, s).await })
+                    let size = format!("{}MB", s.saturating_mul(64));
+                    Box::pin(async move {
+                        seed_embedded_phase(&c, &size, DatasetProfile::Skewed, 777).await
+                    })
                 }))
             },
             run: {

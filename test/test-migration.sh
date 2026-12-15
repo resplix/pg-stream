@@ -3,7 +3,7 @@
 #
 # Prerequisites:
 #   1. docker compose up -d  (from repo root or docker/ directory)
-#   2. bash test/setup-dvdrental.sh
+#   2. make dataset          (or `pg-stream seed --size 16MB --reset`)
 #   3. make build-rust (from the repository root)
 #
 # The test performs:

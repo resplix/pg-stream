@@ -159,7 +159,7 @@ enum Commands {
         #[arg(long)]
         fast_checkpoint: bool,
     },
-    /// Seed the embedded deterministic chaotic ledger dataset (no external downloads).
+    /// Seed the embedded deterministic chaotic ledger dataset via parallel PostgreSQL COPY.
     Seed {
         #[arg(long, help = "PostgreSQL DSN to populate")]
         target: String,
@@ -169,6 +169,15 @@ enum Commands {
         seed: u64,
         #[arg(long, default_value_t = 500)]
         rows: usize,
+        #[arg(
+            long,
+            help = "Target dataset size (e.g. 64MB, 2GiB, 20GB); overrides --rows"
+        )]
+        size: Option<String>,
+        #[arg(long, default_value = "ledger", help = "Shape profile: ledger|wide|skewed")]
+        profile: String,
+        #[arg(long, default_value_t = 4, help = "Concurrent COPY worker connections")]
+        workers: usize,
         #[arg(long)]
         reset: bool,
     },
@@ -413,12 +422,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             schema,
             seed,
             rows,
+            size,
+            profile,
+            workers,
             reset,
         } => {
-            let client = pg_stream_core::pg::connect(&target).await?;
-            let inserted =
-                pg_stream_core::dataset::seed_orders(&client, &schema, seed, rows, reset).await?;
-            println!("seeded_rows={inserted}");
+            let profile: pg_stream_core::dataset::DatasetProfile = profile.parse()?;
+            let seed_target = match size {
+                Some(ref raw) => {
+                    let bytes = pg_stream_core::dataset::parse_byte_size(raw)?;
+                    pg_stream_core::dataset::SeedTarget::Bytes(bytes)
+                }
+                None => pg_stream_core::dataset::SeedTarget::Rows(rows),
+            };
+            let stats = pg_stream_core::dataset::seed_orders_copy(
+                &target,
+                &schema,
+                seed,
+                seed_target,
+                workers,
+                reset,
+                profile,
+            )
+            .await?;
+            let mb_s = if stats.elapsed_secs > 0.0 {
+                (stats.approx_bytes as f64 / 1_000_000.0) / stats.elapsed_secs
+            } else {
+                0.0
+            };
+            println!(
+                "seeded_rows={} approx_bytes={} elapsed_secs={:.2} throughput_mb_s={:.2}",
+                stats.rows_inserted, stats.approx_bytes, stats.elapsed_secs, mb_s
+            );
         }
         Commands::ChaosCdc {
             source,
