@@ -1,6 +1,6 @@
 # Makefile
 
-.PHONY: help test-all test-t0 test-t1 test-t2 test-t3 test-t4 clean dataset db-start db-stop db-reset build build-rust migrate migrate-rust verify verify-rust wal-stream wal-stream-rust wal-export backup-stream backup-job backup-transfer backup-relay test-recovery sql-count sql-verify-all sql-verify-dvdrental sql-verify-pgbench sql-verify-imdb sql-verify-tpch
+.PHONY: help test-all test-t0 test-t1 test-t2 test-t3 test-t4 test-t5 test-fault clean dataset db-start db-stop db-reset build build-rust migrate migrate-rust verify verify-rust wal-stream wal-stream-rust wal-export backup-stream backup-job backup-transfer backup-relay test-recovery sql-count sql-verify-all sql-verify-dvdrental sql-verify-pgbench sql-verify-imdb sql-verify-tpch
 
 help:
 	@echo "Available commands:"
@@ -10,6 +10,7 @@ help:
 	@echo "  make test-t2           - T2: pgbench workload + physical WAL capture"
 	@echo "  make test-t3           - T3: Wide-blob / TOAST overflow profile (32MB)"
 	@echo "  make test-t4           - T4: Skewed hot-partition profile (64MB * scale)"
+	@echo "  make test-fault        - T5: Midstream fault-harness proxy outage + SIGKILL recovery"
 	@echo "  make db-start          - Start all PostgreSQL containers"
 	@echo "  make db-stop           - Stop all containers"
 	@echo "  make db-reset          - Stop and delete all volumes"
@@ -72,6 +73,9 @@ test-t3: build-rust db-start
 
 test-t4: build-rust db-start
 	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase t4
+
+test-t5 test-fault: build-rust db-start
+	cargo run --manifest-path rust/Cargo.toml --bin test-harness -- --phase fault
 
 build: build-rust
 migrate: migrate-rust

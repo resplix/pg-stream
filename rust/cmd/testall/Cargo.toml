@@ -13,8 +13,6 @@ tokio = { workspace = true }
 clap = { workspace = true }
 tokio-postgres = { workspace = true }
 anyhow = { workspace = true }
+fault-harness = "0.2"
 libc = "0.2"
 tempfile = "3"
-
-[dev-dependencies]
-fault-harness = "0.2"

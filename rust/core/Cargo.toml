@@ -29,6 +29,3 @@ blake3 = { workspace = true }
 wal_rs = { package = "resplix-wal-rs", version = "=0.2.0", features = ["sentinel"] }
 sentinel_io = { package = "resplix-sentinel-io", version = "1" }
 tempfile = "3"
-
-[dev-dependencies]
-fault-harness = "0.2"

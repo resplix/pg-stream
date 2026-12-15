@@ -38,15 +38,15 @@ struct TestConfig {
 }
 
 impl TestConfig {
-    fn source_url(&self) -> String {
+    fn source_url_at(&self, host: &str, port: u16) -> String {
         format!(
             "postgres://{}:{}@{}:{}/{}?sslmode=disable",
-            self.source_user,
-            self.source_password,
-            self.source_host,
-            self.source_port,
-            self.source_db
+            self.source_user, self.source_password, host, port, self.source_db
         )
+    }
+
+    fn source_url(&self) -> String {
+        self.source_url_at(&self.source_host, self.source_port)
     }
 
     fn target_url(&self) -> String {
@@ -82,7 +82,7 @@ struct TestPhase {
 #[derive(Parser, Debug)]
 #[command(name = "test-harness")]
 struct Cli {
-    /// Specific phase to run (all, t0, t1, t2, t3, t4)
+    /// Specific phase to run (all, t0, t1, t2, t3, t4, t5, fault)
     #[arg(long, default_value = "all")]
     phase: String,
 
@@ -322,6 +322,129 @@ async fn run_migration(config: &TestConfig) -> Result<()> {
         .arg(&config.checkpoint_dir);
 
     run_child(cmd).await
+}
+
+/// Resets target schema + syncs DDL, starts `fault_harness::proxy::TcpProxy` in front of source,
+/// injects midstream latency + outage + SIGKILL on `pg-stream migrate`, then restores and resumes.
+async fn run_fault_interrupted_migration(config: &TestConfig) -> Result<()> {
+    let _ = std::fs::remove_dir_all(&config.checkpoint_dir);
+    {
+        let target_db = connect(&config.target_url()).await?;
+        target_db
+            .batch_execute(
+                "DROP SCHEMA public CASCADE; \
+                 CREATE SCHEMA public; \
+                 GRANT ALL ON SCHEMA public TO postgres; \
+                 GRANT ALL ON SCHEMA public TO public;",
+            )
+            .await
+            .context("resetting target public schema for fault run")?;
+        drop(target_db);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Copy schema DDL before opening the fault-injected data path.
+    let mut dump_cmd = docker_exec(&config.source_container, &config.source_password);
+    dump_cmd
+        .arg("pg_dump")
+        .arg("-s")
+        .arg("--no-publications")
+        .arg("-h")
+        .arg("localhost")
+        .arg("-p")
+        .arg("5432")
+        .arg("-U")
+        .arg(&config.source_user)
+        .arg(&config.source_db)
+        .stdout(Stdio::piped());
+    let mut dump_child = dump_cmd.spawn().context("starting pg_dump for fault run")?;
+    let dump_stdout = dump_child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("no stdout from pg_dump"))?;
+    let dump_stdio = Stdio::from(dump_stdout.into_owned_fd()?);
+    let mut restore_cmd = docker_exec_with_stdin("pg-target", &config.target_password);
+    restore_cmd
+        .arg("psql")
+        .arg("-X")
+        .arg("-v")
+        .arg("ON_ERROR_STOP=1")
+        .arg("-h")
+        .arg("localhost")
+        .arg("-p")
+        .arg("5432")
+        .arg("-U")
+        .arg(&config.target_user)
+        .arg(&config.target_db)
+        .stdin(dump_stdio)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let restore_status = restore_cmd.status().await?;
+    if !restore_status.success() || !dump_child.wait().await?.success() {
+        return Err(anyhow!("schema restore failed before fault migration"));
+    }
+
+    let upstream_ip = match tokio::net::lookup_host((config.source_host.as_str(), config.source_port))
+        .await?
+        .next()
+    {
+        Some(addr) => addr,
+        None => return Err(anyhow!("unable to resolve upstream source host")),
+    };
+    let proxy = fault_harness::proxy::TcpProxy::start(upstream_ip)
+        .await
+        .context("start fault-harness TcpProxy")?;
+    let proxy_addr = proxy.local_addr();
+    let proxied_source = config.source_url_at(&proxy_addr.ip().to_string(), proxy_addr.port());
+    println!("  Fault proxy listening at {proxy_addr} -> {upstream_ip}");
+
+    let mut child = Command::new(pg_stream_binary())
+        .arg("migrate")
+        .arg("--source")
+        .arg(&proxied_source)
+        .arg("--target")
+        .arg(config.target_url())
+        .arg("--shards")
+        .arg(config.shards.to_string())
+        .arg("--workers")
+        .arg(config.workers.to_string())
+        .arg("--checkpoint-dir")
+        .arg(&config.checkpoint_dir)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn proxied migration")?;
+
+    // Let initial shards flow, inject latency + outage midstream, then SIGKILL.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    proxy.set_delay(std::time::Duration::from_millis(100)).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    proxy.set_available(false).await?;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    println!("  Injected midstream proxy latency + outage + SIGKILL; restoring connectivity...");
+
+    proxy.set_delay(std::time::Duration::ZERO).await?;
+    proxy.set_available(true).await?;
+
+    // Resume using the durable receipts/checkpoint dir through the restored proxy.
+    let mut resume = Command::new(pg_stream_binary());
+    resume
+        .arg("migrate")
+        .arg("--source")
+        .arg(&proxied_source)
+        .arg("--target")
+        .arg(config.target_url())
+        .arg("--shards")
+        .arg(config.shards.to_string())
+        .arg("--workers")
+        .arg(config.workers.to_string())
+        .arg("--checkpoint-dir")
+        .arg(&config.checkpoint_dir);
+    let outcome = run_child(resume).await;
+    let _ = proxy.shutdown().await;
+    outcome
 }
 
 // ============================================
@@ -571,6 +694,32 @@ fn build_phases(config: &TestConfig) -> Vec<TestPhase> {
                 }))
             },
         },
+        TestPhase {
+            name: "T5: Fault-Harness Midstream Proxy Outage + SIGKILL Recovery (32MB)".into(),
+            setup: {
+                let cc = cfg.clone();
+                Some(Box::new(move || {
+                    let c = cc.clone();
+                    Box::pin(async move {
+                        seed_embedded_phase(&c, "32MB", DatasetProfile::WideBlob, 909).await
+                    })
+                }))
+            },
+            run: {
+                let cc = cfg.clone();
+                Some(Box::new(move || {
+                    let c = cc.clone();
+                    Box::pin(async move { run_fault_interrupted_migration(&c).await })
+                }))
+            },
+            verify: {
+                let cc = cfg.clone();
+                Some(Box::new(move || {
+                    let c = cc.clone();
+                    Box::pin(async move { verify_migration(&c).await })
+                }))
+            },
+        },
     ]
 }
 
@@ -625,7 +774,8 @@ async fn main() -> Result<()> {
 
             for (i, phase) in phases.iter().enumerate() {
                 let phase_id = format!("t{i}");
-                if cli.phase != "all" && cli.phase != phase_id {
+                let fault_alias = i == 5 && cli.phase == "fault";
+                if cli.phase != "all" && cli.phase != phase_id && !fault_alias {
                     continue;
                 }
 
