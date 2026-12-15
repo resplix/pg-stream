@@ -8,6 +8,7 @@ name = "test-harness"
 path = "src/main.rs"
 
 [dependencies]
+pg-stream-core = { path = "../../core" }
 tokio = { workspace = true }
 clap = { workspace = true }
 tokio-postgres = { workspace = true }
@@ -16,4 +17,4 @@ libc = "0.2"
 tempfile = "3"
 
 [dev-dependencies]
-fault-harness = { git = "https://github.com/resplix/fault-harness.git", rev = "f23c0cfc94ebcead9dc0e3142b19111efbf3feae" }
+fault-harness = "0.2"
