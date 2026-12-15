@@ -391,11 +391,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         minimum_free_bytes: minimum_free_bytes
                             .unwrap_or(defaults.minimum_free_bytes),
                     };
+                    let relay_output = output.clone();
                     tokio::task::spawn_blocking(move || {
-                        if output.as_os_str() == "-" {
+                        if relay_output.as_os_str() == "-" {
                             stream_to_stdout(&source, &state_dir, &destination, config)
                         } else {
-                            let sink = resplix_backup_relay::RestoreFile::open(&output)?;
+                            let sink = resplix_backup_relay::RestoreFile::open(&relay_output)?;
                             #[cfg(feature = "physical-chaos")]
                             let mut sink = relay_chaos::CrashSink(sink);
                             #[cfg(not(feature = "physical-chaos"))]
