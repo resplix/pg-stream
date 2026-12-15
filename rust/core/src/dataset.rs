@@ -307,6 +307,8 @@ pub async fn seed_orders_copy(
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let inserted_rows = Arc::new(AtomicU64::new(0));
     let inserted_bytes = Arc::new(AtomicU64::new(0));
+    let producer_rows = Arc::clone(&inserted_rows);
+    let producer_bytes = Arc::clone(&inserted_bytes);
 
     let producer = tokio::spawn(async move {
         let mut seq = 0usize;
@@ -335,8 +337,8 @@ pub async fn seed_orders_copy(
             if batch.len() >= BATCH_FLUSH_BYTES {
                 let chunk = Bytes::from(std::mem::take(&mut batch));
                 batch.reserve(BATCH_FLUSH_BYTES);
-                inserted_rows.fetch_add(batch_rows, Ordering::Relaxed);
-                inserted_bytes.fetch_add(batch_est_bytes, Ordering::Relaxed);
+                producer_rows.fetch_add(batch_rows, Ordering::Relaxed);
+                producer_bytes.fetch_add(batch_est_bytes, Ordering::Relaxed);
                 batch_rows = 0;
                 batch_est_bytes = 0;
                 if tx.send(chunk).await.is_err() {
@@ -345,8 +347,8 @@ pub async fn seed_orders_copy(
             }
         }
         if !batch.is_empty() {
-            inserted_rows.fetch_add(batch_rows, Ordering::Relaxed);
-            inserted_bytes.fetch_add(batch_est_bytes, Ordering::Relaxed);
+            producer_rows.fetch_add(batch_rows, Ordering::Relaxed);
+            producer_bytes.fetch_add(batch_est_bytes, Ordering::Relaxed);
             let _ = tx.send(Bytes::from(batch)).await;
         }
     });

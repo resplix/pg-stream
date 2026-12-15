@@ -410,8 +410,9 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fault-harness"
-version = "0.1.0"
-source = "git+https://github.com/resplix/fault-harness.git?rev=f23c0cfc94ebcead9dc0e3142b19111efbf3feae#f23c0cfc94ebcead9dc0e3142b19111efbf3feae"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5384fe2de906c5e2064081134ad157a6b794be9f84223ec6a010a677063b7b8e"
 dependencies = [
  "resplix-wal-rs",
  "serde",
@@ -809,6 +810,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 name = "pg-stream-cli"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "clap",
  "futures",
  "pg-stream-core",
@@ -843,6 +845,7 @@ dependencies = [
  "md-5 0.10.6",
  "pg_walstream",
  "postgres-types",
+ "resplix-sentinel-io",
  "resplix-wal-rs",
  "serde",
  "serde_json",
@@ -861,6 +864,7 @@ dependencies = [
  "clap",
  "fault-harness",
  "libc",
+ "pg-stream-core",
  "tempfile",
  "tokio",
  "tokio-postgres",
@@ -1044,9 +1048,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "resplix-backup-relay"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b659615d152f91d26657bafb931f3b9116ad58af2e2d05b7a29fb18ad17b6a4"
+checksum = "890116b733ecead4d704bd40747bcf9469dde1c89782ab7178768d1420721976"
 dependencies = [
  "blake3",
  "resplix-sentinel-io",
@@ -1073,6 +1077,7 @@ checksum = "6685fc439aa5baadf211b6f4a3a03f2c2db9e4416ee49fbbf6f2d47246d45419"
 dependencies = [
  "crc32c",
  "libc",
+ "resplix-sentinel-io",
  "tempfile",
  "thiserror",
  "windows-sys 0.61.2",
