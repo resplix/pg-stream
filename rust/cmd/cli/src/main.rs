@@ -16,7 +16,86 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Copy all tables from source to target using CTID sharding
+    /// Acquire a PostgreSQL base backup (and coordinated physical WAL when --slot is given).
+    #[command(alias = "backup-stream")]
+    Backup {
+        #[arg(long, default_value = "localhost")]
+        host: String,
+        #[arg(long, default_value_t = 5432)]
+        port: u16,
+        #[arg(long)]
+        user: String,
+        #[arg(long)]
+        output_dir: std::path::PathBuf,
+        #[arg(long)]
+        fast_checkpoint: bool,
+        /// Physical replication slot for coordinated backup + WAL archival.
+        #[arg(long, requires_all = ["start_lsn", "segment_size"])]
+        slot: Option<String>,
+        /// Segment-aligned start LSN retained by --slot.
+        #[arg(long, requires = "slot")]
+        start_lsn: Option<String>,
+        /// Source PostgreSQL WAL segment size in bytes.
+        #[arg(long, requires = "slot")]
+        segment_size: Option<u64>,
+    },
+    /// Transfer an immutable backup artifact in archive or bounded relay mode.
+    /// Use `--output -` in relay mode to stream verified bytes from `RestoreReader` (`io::Read`) to stdout.
+    #[command(alias = "backup-transfer")]
+    Transfer {
+        #[arg(long)]
+        source: std::path::PathBuf,
+        #[arg(long = "spool-dir", alias = "state-dir")]
+        state_dir: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+        #[arg(long)]
+        resume: bool,
+        /// Archive keeps the full transfer journal. Relay bounds both spools.
+        #[arg(long, value_enum, default_value = "archive")]
+        mode: BackupTransferMode,
+        /// Destination spool directory in relay mode.
+        #[arg(long = "dest-spool-dir", alias = "destination-state-dir", required_if_eq("mode", "relay"))]
+        destination_state_dir: Option<std::path::PathBuf>,
+        /// Chunk payload size in bytes for bounded relay mode.
+        #[arg(long, requires = "destination_state_dir")]
+        chunk_bytes: Option<u32>,
+        /// Encoded byte limit for the source-side WAL spool.
+        #[arg(long = "spool-max-bytes", alias = "relay-max-bytes", requires = "destination_state_dir")]
+        relay_max_bytes: Option<u64>,
+        /// Encoded byte limit for the destination spool.
+        #[arg(long = "dest-spool-max-bytes", alias = "destination-max-bytes", requires = "destination_state_dir")]
+        destination_max_bytes: Option<u64>,
+        /// Minimum free filesystem space to reserve at each spool.
+        #[arg(long = "min-free-bytes", alias = "minimum-free-bytes", requires = "destination_state_dir")]
+        minimum_free_bytes: Option<u64>,
+    },
+    /// Capture physical PostgreSQL WAL into a durable local journal.
+    #[command(alias = "wal-stream", alias = "physical-capture")]
+    Cdc {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        slot: String,
+        #[arg(long = "spool-dir", alias = "state-dir")]
+        state_dir: std::path::PathBuf,
+        #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
+        start_lsn: Option<String>,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        until_lsn: Option<String>,
+    },
+    /// Compare row counts and checksums between source and target.
+    Verify {
+        #[arg(long, help = "source PostgreSQL DSN (required)")]
+        source: String,
+        #[arg(long, help = "target PostgreSQL DSN (required)")]
+        target: String,
+        #[arg(long, default_value = "public", help = "schema to verify")]
+        schema: String,
+    },
+    /// Copy all tables from source to target using CTID sharding.
     Migrate {
         #[arg(long, help = "source PostgreSQL DSN (required)")]
         source: String,
@@ -47,25 +126,9 @@ enum Commands {
         #[arg(long, help = "Use target receipts for this frozen-source migration ID")]
         migration_id: Option<String>,
     },
-    /// Stream raw PostgreSQL WAL into a durable local journal.
-    #[command(name = "wal-stream", alias = "physical-capture")]
-    WalStream {
-        #[arg(long)]
-        source: String,
-        #[arg(long)]
-        slot: String,
-        #[arg(long)]
-        state_dir: std::path::PathBuf,
-        #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
-        start_lsn: Option<String>,
-        #[arg(long)]
-        resume: bool,
-        #[arg(long)]
-        until_lsn: Option<String>,
-    },
     /// Export complete captured PostgreSQL WAL segments for archive recovery.
     WalExport {
-        #[arg(long, help = "Existing physical capture journal")]
+        #[arg(long = "spool-dir", alias = "state-dir", help = "Existing physical capture journal")]
         state_dir: std::path::PathBuf,
         #[arg(long, help = "New directory for exported segments")]
         output_dir: std::path::PathBuf,
@@ -76,7 +139,8 @@ enum Commands {
         #[arg(long, help = "Exclusive segment boundary to stop exporting")]
         until_lsn: String,
     },
-    /// Acquire a base backup and archive the WAL required to recover it.
+    /// Legacy alias for coordinated `backup --slot ...`.
+    #[command(hide = true, name = "backup-job")]
     BackupJob {
         #[arg(long, default_value = "localhost")]
         host: String,
@@ -86,65 +150,38 @@ enum Commands {
         user: String,
         #[arg(long)]
         slot: String,
-        #[arg(
-            long,
-            help = "Segment-aligned start of WAL retained by the physical slot"
-        )]
+        #[arg(long)]
         start_lsn: String,
-        #[arg(long, help = "Source WAL segment size in bytes")]
+        #[arg(long)]
         segment_size: u64,
         #[arg(long)]
         output_dir: std::path::PathBuf,
         #[arg(long)]
         fast_checkpoint: bool,
     },
-    /// Stream a PostgreSQL base backup into a new local archive directory.
-    BackupStream {
-        #[arg(long, default_value = "localhost")]
-        host: String,
-        #[arg(long, default_value_t = 5432)]
-        port: u16,
-        #[arg(long)]
-        user: String,
-        #[arg(long)]
-        output_dir: std::path::PathBuf,
-        #[arg(long)]
-        fast_checkpoint: bool,
-    },
-    /// Transfer an immutable base-backup archive with crash recovery.
-    BackupTransfer {
-        #[arg(long)]
-        source: std::path::PathBuf,
-        #[arg(long)]
-        state_dir: std::path::PathBuf,
-        #[arg(long)]
-        output: std::path::PathBuf,
-        #[arg(long)]
-        resume: bool,
-        /// Archive keeps the full transfer journal. Relay bounds both spools.
-        #[arg(long, value_enum, default_value = "archive")]
-        mode: BackupTransferMode,
-        /// State directory for the destination spool in relay mode
-        #[arg(long, required_if_eq("mode", "relay"))]
-        destination_state_dir: Option<std::path::PathBuf>,
-        /// Encoded byte limit for the source-side WAL spool
-        #[arg(long, requires = "destination_state_dir")]
-        relay_max_bytes: Option<u64>,
-        /// Encoded byte limit for the destination spool
-        #[arg(long, requires = "destination_state_dir")]
-        destination_max_bytes: Option<u64>,
-        /// Minimum free filesystem space to reserve at each spool
-        #[arg(long, requires = "destination_state_dir")]
-        minimum_free_bytes: Option<u64>,
-    },
-    /// Compare row counts and checksums between source and target
-    Verify {
-        #[arg(long, help = "source PostgreSQL DSN (required)")]
-        source: String,
-        #[arg(long, help = "target PostgreSQL DSN (required)")]
+    /// Seed the embedded deterministic chaotic ledger dataset (no external downloads).
+    Seed {
+        #[arg(long, help = "PostgreSQL DSN to populate")]
         target: String,
-        #[arg(long, default_value = "public", help = "schema to verify")]
+        #[arg(long, default_value = "public")]
         schema: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 500)]
+        rows: usize,
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Simulate live INSERT/UPDATE/DELETE mutations on the embedded dataset to exercise CDC.
+    ChaosCdc {
+        #[arg(long, help = "PostgreSQL DSN to mutate")]
+        source: String,
+        #[arg(long, default_value = "public")]
+        schema: String,
+        #[arg(long, default_value_t = 7)]
+        seed: u64,
+        #[arg(long, default_value_t = 60)]
+        rounds: usize,
     },
 }
 
@@ -217,7 +254,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 return Err(format!("migrate: {} shard(s) failed", failures).into());
             }
         }
-        Commands::WalStream {
+        Commands::Cdc {
             source,
             slot,
             state_dir,
@@ -276,30 +313,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let ready = job.run(&output_dir, fast_checkpoint).await?;
             println!("{ready}");
         }
-        Commands::BackupStream {
+        Commands::Backup {
             host,
             port,
             user,
             output_dir,
             fast_checkpoint,
+            slot,
+            start_lsn,
+            segment_size,
         } => {
-            pg_stream_core::wal::backup::stream_base_backup(
-                &host,
-                port,
-                &user,
-                &output_dir,
-                fast_checkpoint,
-            )
-            .await?;
-            println!("backup_dir={}", output_dir.display());
+            if let Some(slot) = slot {
+                let start_lsn = start_lsn.ok_or("coordinated backup requires --start-lsn")?;
+                let segment_size =
+                    segment_size.ok_or("coordinated backup requires --segment-size")?;
+                let job = pg_stream_core::wal::job::BackupJob {
+                    host,
+                    port,
+                    user,
+                    slot,
+                    start_lsn: pg_walstream::types::parse_lsn(&start_lsn)?,
+                    segment_size,
+                };
+                let ready = job.run(&output_dir, fast_checkpoint).await?;
+                println!("{ready}");
+            } else {
+                pg_stream_core::wal::backup::stream_base_backup(
+                    &host,
+                    port,
+                    &user,
+                    &output_dir,
+                    fast_checkpoint,
+                )
+                .await?;
+                println!("backup_dir={}", output_dir.display());
+            }
         }
-        Commands::BackupTransfer {
+        Commands::Transfer {
             source,
             state_dir,
             output,
             resume,
             mode,
             destination_state_dir,
+            chunk_bytes,
             relay_max_bytes,
             destination_max_bytes,
             minimum_free_bytes,
@@ -307,7 +364,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let bytes = match mode {
                 BackupTransferMode::Archive => {
                     if destination_state_dir.is_some() {
-                        return Err("--destination-state-dir is available in relay mode".into());
+                        return Err("--dest-spool-dir is available in relay mode".into());
                     }
                     pg_stream_core::wal::backup::transfer_backup(
                         &source, &state_dir, &output, resume,
@@ -315,35 +372,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
                 BackupTransferMode::Relay => {
                     let destination = destination_state_dir
-                        .ok_or("relay mode requires --destination-state-dir")?;
+                        .ok_or("relay mode requires --dest-spool-dir")?;
                     let defaults = resplix_backup_relay::Config::default();
                     let config = resplix_backup_relay::Config {
+                        chunk_bytes: chunk_bytes.unwrap_or(defaults.chunk_bytes),
                         relay_bytes: relay_max_bytes.unwrap_or(defaults.relay_bytes),
                         destination_bytes: destination_max_bytes
                             .unwrap_or(defaults.destination_bytes),
                         minimum_free_bytes: minimum_free_bytes
                             .unwrap_or(defaults.minimum_free_bytes),
-                        ..defaults
                     };
                     tokio::task::spawn_blocking(move || {
-                        let sink = resplix_backup_relay::RestoreFile::open(&output)?;
-                        #[cfg(feature = "physical-chaos")]
-                        let mut sink = relay_chaos::CrashSink(sink);
-                        #[cfg(not(feature = "physical-chaos"))]
-                        let mut sink = sink;
-                        resplix_backup_relay::relay_backup(
-                            &source,
-                            &state_dir,
-                            &destination,
-                            config,
-                            &mut sink,
-                        )
+                        if output.as_os_str() == "-" {
+                            stream_to_stdout(&source, &state_dir, &destination, config)
+                        } else {
+                            let sink = resplix_backup_relay::RestoreFile::open(&output)?;
+                            #[cfg(feature = "physical-chaos")]
+                            let mut sink = relay_chaos::CrashSink(sink);
+                            #[cfg(not(feature = "physical-chaos"))]
+                            let mut sink = sink;
+                            resplix_backup_relay::relay_backup(
+                                &source,
+                                &state_dir,
+                                &destination,
+                                config,
+                                &mut sink,
+                            )
+                        }
                     })
                     .await??
                     .bytes
                 }
             };
-            println!("backup_bytes={bytes}");
+            if output.as_os_str() != "-" {
+                println!("backup_bytes={bytes}");
+            }
+        }
+        Commands::Seed {
+            target,
+            schema,
+            seed,
+            rows,
+            reset,
+        } => {
+            let client = pg_stream_core::pg::connect(&target).await?;
+            let inserted =
+                pg_stream_core::dataset::seed_orders(&client, &schema, seed, rows, reset).await?;
+            println!("seeded_rows={inserted}");
+        }
+        Commands::ChaosCdc {
+            source,
+            schema,
+            seed,
+            rounds,
+        } => {
+            let client = pg_stream_core::pg::connect(&source).await?;
+            let (ins, upd, del) =
+                pg_stream_core::dataset::run_cdc_mutations(&client, &schema, seed, rounds).await?;
+            println!("cdc_mutations inserts={ins} updates={upd} deletes={del}");
         }
         Commands::Verify {
             source,
@@ -388,4 +474,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     Ok(())
+}
+
+fn stream_to_stdout(
+    source: &std::path::Path,
+    relay_dir: &std::path::Path,
+    destination_dir: &std::path::Path,
+    config: resplix_backup_relay::Config,
+) -> Result<resplix_backup_relay::BackupIdentity, resplix_backup_relay::RelayError> {
+    use std::io::{self, Read, Write};
+    resplix_backup_relay::relay_with_reader(
+        &resplix_backup_relay::BackupFile(source),
+        relay_dir,
+        destination_dir,
+        config,
+        b"stdout-stream",
+        |reader| {
+            if reader.durable_offset() != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "stdout relay cannot resume from a nonzero checkpoint; pass a file path to --output",
+                ));
+            }
+            reader.confirm_resume()?;
+            let mut stdout = io::stdout().lock();
+            let mut hasher = blake3::Hasher::new();
+            let mut total = 0u64;
+            while let Some(chunk) = reader.next_chunk()? {
+                let mut buf = vec![0u8; chunk.bytes];
+                reader.read_exact(&mut buf)?;
+                stdout.write_all(&buf)?;
+                stdout.flush()?;
+                hasher.update(&buf);
+                total += buf.len() as u64;
+                reader.acknowledge()?;
+            }
+            reader.verify(resplix_backup_relay::BackupIdentity {
+                bytes: total,
+                blake3: *hasher.finalize().as_bytes(),
+            })
+        },
+    )
 }

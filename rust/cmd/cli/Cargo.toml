@@ -22,4 +22,5 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 futures = { workspace = true }
 pg_walstream = { workspace = true }
+blake3 = { workspace = true }
 resplix-backup-relay = "=0.2.0"

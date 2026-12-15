@@ -4,11 +4,18 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::Path,
+    time::Duration,
 };
 
 use pg_walstream::{CancellationToken, Lsn, connection::PgReplicationConnection, types::parse_lsn};
 use serde::{Deserialize, Serialize};
-use wal_rs::{AppendOutcome, Writer};
+use tracing::warn;
+use wal_rs::{
+    AppendOutcome, Writer,
+    sentinel::{ShutdownSignals, StorageProbe},
+};
+
+const SLOW_SYNC_THRESHOLD: Duration = Duration::from_millis(250);
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -95,7 +102,17 @@ pub(super) async fn capture(
     }
 
     let mut journal = Writer::open(state_dir)?;
-    let previous = recover_head(
+    let shutdown = match ShutdownSignals::install() {
+        Ok(signals) => {
+            journal.watch_shutdown(signals);
+            Some(signals)
+        }
+        Err(error) => {
+            warn!(error = %error, "could not install Sentinel shutdown signal handler");
+            None
+        }
+    };
+    let (previous, mut chunk_index) = recover_head(
         &mut journal,
         start.is_none(),
         &system_id,
@@ -142,6 +159,10 @@ pub(super) async fn capture(
         job.progress.send_replace(Some(progress.clone()));
     }
     loop {
+        if let Some(signal) = shutdown.and_then(|signals| signals.received()) {
+            warn!(signal = ?signal, "shutdown requested; stopping physical WAL capture cleanly");
+            return Ok(Lsn::from(next));
+        }
         let message = match connection.get_copy_data_async(&cancel).await {
             Ok(message) => message,
             Err(_) if cancel.is_cancelled() => return Ok(Lsn::from(next)),
@@ -154,7 +175,14 @@ pub(super) async fn capture(
                 if payload.is_empty() {
                     continue;
                 }
-                next = persist_chunk(&mut journal, next, offset, payload, until)?;
+                next = persist_chunk(
+                    &mut journal,
+                    &mut chunk_index,
+                    next,
+                    offset,
+                    payload,
+                    until,
+                )?;
                 // The sender's advertised WAL end can be ahead of this message.
                 // Application replay into a standby is outside this receiver.
                 connection
@@ -206,7 +234,7 @@ pub fn export_physical_wal(
     // Open only an existing journal; Writer holds the lock while we replay it.
     wal_rs::Manifest::open(state_dir.join("MANIFEST"))?;
     let journal = Writer::open(state_dir)?;
-    let (head, _) = read_head(&journal)?;
+    let (head, _, _) = read_head(&journal)?;
     let (origin, durable_end) =
         head.ok_or_else(|| invalid("journal has no durable capture header"))?;
     if start < origin.start || end > durable_end {
@@ -261,7 +289,7 @@ pub(super) fn verify_physical_wal_archive(
     }
     wal_rs::Manifest::open(state_dir.join("MANIFEST"))?;
     let journal = Writer::open(state_dir)?;
-    let (head, _) = read_head(&journal)?;
+    let (head, _, _) = read_head(&journal)?;
     let (origin, durable_end) =
         head.ok_or_else(|| invalid("journal has no durable capture header"))?;
     if origin.timeline != timeline || start < origin.start || end > durable_end {
@@ -347,8 +375,8 @@ fn recover_head(
     timeline: u32,
     slot: &str,
     server_end: u64,
-) -> Result<Option<(Origin, u64)>> {
-    let (mut head, durable_records) = read_head(journal)?;
+) -> Result<(Option<(Origin, u64)>, Vec<(u64, u64, u64)>)> {
+    let (mut head, durable_records, mut index) = read_head(journal)?;
     let complete_records = journal.next_sequence_id();
     if complete_records > durable_records {
         if !resume || complete_records - durable_records != 1 {
@@ -364,13 +392,13 @@ fn recover_head(
         // checksum-valid frame survived, confirm it before starting the source
         // session. No source feedback can refer to it until this sync succeeds.
         sync(journal)?;
-        (head, _) = read_head(journal)?;
+        (head, _, index) = read_head(journal)?;
         if let Some((origin, next)) = &head {
             validate_origin(origin, system_id, timeline, slot)?;
             validate_limits(*next, server_end, None)?;
         }
     }
-    Ok(head)
+    Ok((head, index))
 }
 
 fn validate_origin(origin: &Origin, system_id: &str, timeline: u32, slot: &str) -> Result<()> {
@@ -380,10 +408,10 @@ fn validate_origin(origin: &Origin, system_id: &str, timeline: u32, slot: &str) 
     Ok(())
 }
 
-fn read_head(journal: &Writer) -> Result<(Option<(Origin, u64)>, u64)> {
+fn read_head(journal: &Writer) -> Result<(Option<(Origin, u64)>, u64, Vec<(u64, u64, u64)>)> {
     let mut records = journal.replay();
     let Some(first) = records.next().transpose()? else {
-        return Ok((None, 0));
+        return Ok((None, 0, Vec::new()));
     };
     let origin: Origin = serde_json::from_slice(&first.payload)?;
     if origin.format != FORMAT {
@@ -391,6 +419,7 @@ fn read_head(journal: &Writer) -> Result<(Option<(Origin, u64)>, u64)> {
     }
     let mut next = origin.start;
     let mut count = 1;
+    let mut index = Vec::new();
     for record in records {
         let record = record?;
         let (offset, payload) = unpack(&record.payload)?;
@@ -398,13 +427,15 @@ fn read_head(journal: &Writer) -> Result<(Option<(Origin, u64)>, u64)> {
             return Err(invalid("noncontiguous WAL in journal").into());
         }
         next = end_offset(offset, payload.len())?;
+        index.push((record.sequence_id, offset, next));
         count += 1;
     }
-    Ok((Some((origin, next)), count))
+    Ok((Some((origin, next)), count, index))
 }
 
 fn persist_chunk(
     journal: &mut Writer,
+    index: &mut Vec<(u64, u64, u64)>,
     next: u64,
     offset: u64,
     bytes: &[u8],
@@ -417,28 +448,40 @@ fn persist_chunk(
     let overlap = next.min(end) - offset;
     let overlap = usize::try_from(overlap)?;
     if overlap != 0 {
-        verify_overlap(journal, offset, &bytes[..overlap])?;
+        verify_overlap(journal, index, offset, &bytes[..overlap])?;
     }
     let limit = until.unwrap_or(end).min(end);
     if limit <= next {
         return Ok(next);
     }
     let length = usize::try_from(limit - offset)?;
+    let seq = journal.next_sequence_id();
     let mut record = next.to_be_bytes().to_vec();
     record.extend_from_slice(&bytes[overlap..length]);
     append(journal, record)?;
     #[cfg(feature = "physical-chaos")]
     barrier("before_sync")?;
     sync(journal)?;
+    index.push((seq, next, limit));
     #[cfg(feature = "physical-chaos")]
     barrier("before_feedback")?;
     Ok(limit)
 }
 
-fn verify_overlap(journal: &Writer, offset: u64, bytes: &[u8]) -> Result<()> {
+fn verify_overlap(
+    journal: &Writer,
+    index: &[(u64, u64, u64)],
+    offset: u64,
+    bytes: &[u8],
+) -> Result<()> {
     let end = end_offset(offset, bytes.len())?;
     let mut compared = offset;
-    for record in journal.replay().skip(1) {
+    let pos = index.partition_point(|&(_, _, chunk_end)| chunk_end <= offset);
+    let start_seq = index
+        .get(pos)
+        .map(|&(seq, _, _)| seq)
+        .ok_or_else(|| invalid("physical WAL replay overlaps bytes outside the journal"))?;
+    for record in journal.replay_from(start_seq)? {
         let record = record?;
         let (start, payload) = unpack(&record.payload)?;
         let record_end = end_offset(start, payload.len())?;
@@ -476,9 +519,15 @@ pub(super) fn append(journal: &mut Writer, record: Vec<u8>) -> Result<()> {
 }
 
 pub(super) fn sync(journal: &mut Writer) -> Result<()> {
-    let committed = journal.sync()?;
-    if !matches!(committed, AppendOutcome::Durable) {
-        return Err(io::Error::other(format!("capture sync failed: {committed:?}")).into());
+    let probe = StorageProbe::new(SLOW_SYNC_THRESHOLD);
+    let observation = journal.sync_observed(&probe)?;
+    if let Some(event) = observation.event {
+        warn!(event = ?event, "physical WAL sync telemetry event");
+    }
+    if !matches!(observation.outcome, AppendOutcome::Durable) {
+        return Err(
+            io::Error::other(format!("capture sync failed: {:?}", observation.outcome)).into(),
+        );
     }
     Ok(())
 }
@@ -571,17 +620,17 @@ mod tests {
         drop(journal);
 
         let mut journal = Writer::open(directory.path())?;
-        let (head, count) = read_head(&journal)?;
+        let (head, count, mut index) = read_head(&journal)?;
         assert_eq!(head.unwrap().1, 4099);
         assert_eq!(count, 2);
         assert!(recover_head(&mut journal, true, "other", 1, "capture", 4102).is_err());
         assert_eq!(read_head(&journal)?.1, 2);
-        let (_, next) = recover_head(&mut journal, true, "42", 1, "capture", 4102)?.unwrap();
+        let (_, next) = recover_head(&mut journal, true, "42", 1, "capture", 4102)?.0.unwrap();
         assert_eq!(next, 4102);
-        assert!(persist_chunk(&mut journal, next, 4101, b"X", None).is_err());
-        assert!(persist_chunk(&mut journal, next, 4103, b"g", None).is_err());
+        assert!(persist_chunk(&mut journal, &mut index, next, 4101, b"X", None).is_err());
+        assert!(persist_chunk(&mut journal, &mut index, next, 4103, b"g", None).is_err());
         assert_eq!(
-            persist_chunk(&mut journal, next, 4100, b"efghi", Some(4103))?,
+            persist_chunk(&mut journal, &mut index, next, 4100, b"efghi", Some(4103))?,
             4103
         );
         assert_eq!(read_head(&journal)?.0.unwrap().1, 4103);

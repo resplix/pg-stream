@@ -1,4 +1,5 @@
 pub mod ctid;
+pub mod dataset;
 pub mod migrate;
 pub mod pg;
 mod receipts;

@@ -79,7 +79,7 @@ pub async fn get_ctid_range(
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1
           AND c.relname = $2
-          AND c.relkind IN ('r','p')
+          AND c.relkind = 'r'
     "#;
     let row = client.query_one(q, &[&schema, &table]).await?;
     let mut total_blocks: i64 = row.get(0);
@@ -88,10 +88,12 @@ pub async fn get_ctid_range(
     if total_blocks <= 0 {
         total_blocks = 1;
     }
+    let max_block = u32::try_from(total_blocks - 1)
+        .map_err(|_| format!("table {schema}.{table} exceeds u32 CTID block range"))?;
 
     Ok(CTIDRange {
         min_block: 0,
-        max_block: (total_blocks - 1) as u32,
+        max_block,
         total_blocks,
         estimated_rows,
     })

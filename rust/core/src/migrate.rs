@@ -131,7 +131,17 @@ pub async fn migrate_with_receipts(
 fn local_migration_id(cfg: &Config) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let directory = Path::new(&cfg.checkpoint_dir);
     std::fs::create_dir_all(directory)?;
-    let key = blake3::hash(cfg.schema.as_bytes()).to_hex();
+    let mut hasher = blake3::Hasher::new();
+    let source_ep: tokio_postgres::Config = cfg.source_dsn.parse()?;
+    let target_ep: tokio_postgres::Config = cfg.target_dsn.parse()?;
+    let scope = serde_json::to_vec(&(
+        format!("{:?}:{:?}", source_ep.get_hosts(), source_ep.get_ports()),
+        format!("{:?}:{:?}", target_ep.get_hosts(), target_ep.get_ports()),
+        &cfg.schema,
+        &cfg.tables,
+    ))?;
+    hasher.update(&scope);
+    let key = hasher.finalize().to_hex();
     let marker = directory.join(format!(".pg-stream-{key}.id"));
     match std::fs::read_to_string(&marker) {
         Ok(id) => return Ok(id),
@@ -653,15 +663,16 @@ async fn table_checksum(
     if cols.is_empty() {
         return Err(format!("table {}.{} has no columns", schema, table).into());
     }
-    let quoted_cols: Vec<String> = cols.iter().map(|c| pg::quote_identifier(c)).collect();
-    let order_by = quoted_cols.join(", ");
     let relation = format!(
         "{}.{}",
         pg::quote_identifier(schema),
         pg::quote_identifier(table)
     );
-    let query =
-        format!("SELECT md5(t::text) FROM (SELECT * FROM {relation} ORDER BY {order_by}) t");
+    // Order by row text rather than individual columns so types without `<`
+    // (such as json, xml, or geometric types) still verify deterministically.
+    let query = format!(
+        "SELECT md5(row_text) FROM (SELECT t::text AS row_text FROM {relation} t) s ORDER BY row_text"
+    );
     let rows = client.query(&query, &[]).await?;
     let mut hasher = Md5::new();
     for row in rows {
