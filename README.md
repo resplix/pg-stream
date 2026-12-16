@@ -404,6 +404,12 @@ make backup-relay BACKUP_SOURCE=./backups/base-001/base.tar \
 
 The relay and destination directories can be on separate mounted filesystems accessible to the CLI. Each spool defaults to 64 MiB and can be set with `--relay-max-bytes` and `--destination-max-bytes`. Use `--minimum-free-bytes` to change the 32 MiB filesystem reserve. The target still needs room for the restored backup. Use PostgreSQL's restore procedure after transfer completes.
 
+#### What the two spool directories contain
+
+`--state-dir` (or `BACKUP_RELAY_STATE_DIR` with Make) is the **relay WAL spool**. It stores source chunks durably received but not yet safely handed off to the destination spool. `--destination-state-dir` (or `BACKUP_DESTINATION_STATE_DIR`) is the **destination WAL spool**. It stores handed-off chunks until the restore worker writes and syncs them to the output file; its `RESTORE` checkpoint records the durable byte offset. Each spool has its own `chunks/` WAL and job binding state. A full destination spool applies backpressure; the relay pauses source reads when its own bounded spool also fills.
+
+The output path, such as `/restore/base-001.tar`, is the separate **restore artifact**, not the destination spool. It must have room for the complete backup even though each WAL spool is bounded. Keep the immutable source, both spool paths, output path, and chunk size unchanged when resuming. The relay verifies the completed file's byte count and BLAKE3 identity before PostgreSQL recovery uses it. `make test-recovery` exercises interruption and resumption of this relay path, then restores PostgreSQL from the backup and exported WAL. `make test-fault` exercises the separate row-migration path.
+
 ## Run a coordinated backup job
 
 `backup-job` starts the physical WAL receiver before acquiring the base backup.
