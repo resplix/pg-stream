@@ -176,7 +176,6 @@ pub fn restore_backup_job(
         .context("unpack PostgreSQL base backup")?;
     fs::copy(source.join("base/backup_manifest"), pgdata.join("backup_manifest"))
         .context("copy PostgreSQL backup manifest")?;
-    fs::copy(source.join("ready.json"), pgdata.join("resplix-ready.json"))?;
     ensure!(pgdata.join("PG_VERSION").is_file(), "base archive has no PG_VERSION");
     ensure!(pgdata.join("backup_manifest").is_file(), "base archive has no backup manifest");
 
