@@ -24,3 +24,4 @@ futures = { workspace = true }
 pg_walstream = { workspace = true }
 blake3 = { workspace = true }
 resplix-backup-relay = "=0.2.1"
+tar = "0.4"
