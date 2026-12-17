@@ -333,23 +333,19 @@ def verify_coordinated_backup(cli, work, port, env, sql):
     count = (ready["archive_end"] - ready["archive_start"]) // segment_size
     assert count > 0 and len(list((directory / "archive").iterdir())) == count
 
-    # Verify the copied data and the required archived WAL using PostgreSQL tooling.
-    extracted = work / "coordinated-verify"
-    extracted.mkdir(mode=0o700)
-    run("tar", "-xf", str(directory / "base" / "base.tar"), "-C", str(extracted), seconds=30)
-    shutil.copyfile(manifest_path, extracted / "backup_manifest")
-    run("pg_verifybackup", "--no-parse-wal", str(extracted), seconds=30)
+    # Use the public restore command to relay, verify, and prepare the complete
+    # physical backup bundle, including each required WAL segment.
+    extracted = work / "coordinated-restore-data"
+    run(cli, "restore", "--source", str(directory), "--target-dir", str(extracted),
+        "--spool-dir", str(work / "restore-relay"), "--dest-spool-dir",
+        str(work / "restore-destination"), "--min-free-bytes", "0", env=env, seconds=120)
     restored_port = None
     with socket.socket() as bind:
         bind.bind(("127.0.0.1", 0))
         restored_port = bind.getsockname()[1]
-    (extracted / "recovery.signal").touch()
-    archive = directory / "archive"
+    archive = extracted / "resplix-wal-archive"
     with (extracted / "postgresql.auto.conf").open("a") as config:
-        config.write(f"restore_command = 'cp -- {archive}/%f %p'\n"
-                     "recovery_target = 'immediate'\n"
-                     "recovery_target_timeline = 'current'\n"
-                     "recovery_target_action = 'pause'\n")
+        config.write("recovery_target_action = 'pause'\n")
     log = work / "coordinated-restore.log"
     def restored_sql(query):
         return run("psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
