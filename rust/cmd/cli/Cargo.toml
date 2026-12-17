@@ -15,6 +15,7 @@ path = "src/main.rs"
 physical-chaos = ["pg-stream-core/physical-chaos"]
 
 [dependencies]
+anyhow = "1"
 pg-stream-core = { path = "../../core", version = "0.1.0" }
 tokio = { workspace = true }
 clap = { workspace = true }
@@ -25,3 +26,5 @@ pg_walstream = { workspace = true }
 blake3 = { workspace = true }
 resplix-backup-relay = "=0.2.1"
 tar = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
