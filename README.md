@@ -436,6 +436,28 @@ restarts an incomplete acquisition. WAL capture resumes from the last durable
 source position. The job supports a single timeline and may wait for the last
 required segment to finish. [PostgreSQL backup manifest WAL ranges](https://www.postgresql.org/docs/18/backup-manifest-wal-ranges.html)
 
+### Restore a coordinated backup
+
+`restore` relays `base/base.tar` and each required WAL segment through bounded
+WAL spools, checks the bundle ranges against `backup_manifest`, runs
+`pg_verifybackup`, and prepares a new data directory with a local WAL
+`restore_command`. It does not replace an existing data directory or start the
+server. Keep the source bundle and both spool paths unchanged to resume.
+
+```sh
+pg-stream restore --source ./backups/backup-001 \
+  --target-dir /restore/pgdata \
+  --spool-dir /restore/state/relay \
+  --dest-spool-dir /restore/state/destination
+
+pg_ctl -D /restore/pgdata start
+```
+
+PostgreSQL replays the archived WAL to the backup's consistent recovery point
+and promotes the restored instance. The restore area needs room for the
+extracted data directory and its WAL archive; the two spool limits only bound
+in-flight chunks.
+
 ## Capture and export physical WAL
 
 The CLI's `wal-stream` command captures raw PostgreSQL WAL from a precreated
