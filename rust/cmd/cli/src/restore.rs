@@ -17,6 +17,22 @@ struct ReadyBackup {
     archive_end: u64,
 }
 
+#[derive(serde::Deserialize)]
+struct BackupManifest {
+    #[serde(rename = "WAL-Ranges")]
+    wal_ranges: Vec<ManifestWalRange>,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestWalRange {
+    #[serde(rename = "Timeline")]
+    timeline: u32,
+    #[serde(rename = "Start-LSN")]
+    start: String,
+    #[serde(rename = "End-LSN")]
+    end: String,
+}
+
 /// Restore a coordinated PostgreSQL backup-job bundle into a new data directory.
 /// Base and WAL files are relayed independently so each file resumes from its own
 /// durable WAL offset. PostgreSQL performs WAL recovery when the operator starts it.
@@ -74,11 +90,21 @@ pub fn restore_backup_job(
     let ready: ReadyBackup = serde_json::from_reader(
         File::open(source.join("ready.json")).context("backup-job is missing ready.json")?,
     )?;
+    let manifest: BackupManifest = serde_json::from_reader(
+        File::open(source.join("base/backup_manifest"))
+            .context("backup-job is missing base/backup_manifest")?,
+    )?;
+    let [range] = manifest.wal_ranges.as_slice() else {
+        anyhow::bail!("base backup must require WAL from exactly one timeline")
+    };
     ensure!(
         ready.required_start < ready.required_end
             && ready.archive_start <= ready.required_start
             && ready.required_end <= ready.archive_end
-            && ready.archive_start < ready.archive_end,
+            && ready.archive_start < ready.archive_end
+            && ready.timeline == range.timeline
+            && ready.required_start == parse_lsn(&range.start)?
+            && ready.required_end == parse_lsn(&range.end)?,
         "backup-job WAL range metadata is invalid"
     );
     let source_archive = source.join("archive");
@@ -101,6 +127,11 @@ pub fn restore_backup_job(
     );
     let expected_count = (ready.archive_end - ready.archive_start) / first_size;
     ensure!(expected_count == segments.len() as u64, "WAL archive is incomplete");
+    ensure!(
+        ready.archive_start.is_multiple_of(first_size)
+            && ready.archive_end.is_multiple_of(first_size),
+        "WAL archive range is not segment-aligned"
+    );
     let segments_per_log = (1u64 << 32) / first_size;
     let first_segment_number = ready.archive_start / first_size;
     let mut total_bytes = base_identity.bytes;
@@ -200,6 +231,13 @@ fn relay_file(
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn parse_lsn(value: &str) -> Result<u64> {
+    let (high, low) = value.split_once('/').context("invalid LSN in backup manifest")?;
+    let high = u32::from_str_radix(high, 16).context("invalid LSN high word")?;
+    let low = u32::from_str_radix(low, 16).context("invalid LSN low word")?;
+    Ok((u64::from(high) << 32) | u64::from(low))
 }
 
 fn sync_tree(path: &Path) -> io::Result<()> {
