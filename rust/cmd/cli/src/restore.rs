@@ -34,9 +34,14 @@ pub fn restore_backup_job(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let parent = target.parent().unwrap_or(Path::new("."));
+    let parent = target
+        .parent()
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .context("resolve restore target parent")?;
     ensure!(parent.is_dir(), "restore target parent must exist");
     let target_name = target.file_name().context("target needs a directory name")?;
+    let final_target = parent.join(target_name);
     let stage = parent.join(format!(".{}.resplix-restore-stage", target_name.to_string_lossy()));
     let source_marker = source.as_os_str().as_encoded_bytes();
     match fs::symlink_metadata(&stage) {
@@ -151,8 +156,14 @@ pub fn restore_backup_job(
         .context("run pg_verifybackup (install PostgreSQL client tools)")?;
     ensure!(verify.success(), "pg_verifybackup rejected the restored base backup");
 
-    let final_wal = target.join("resplix-wal-archive");
-    fs::rename(&wal_stage, &final_wal).context("place WAL archive in restore directory")?;
+    let final_wal = final_target.join("resplix-wal-archive");
+    let pg_wal_archive = pgdata.join("resplix-wal-archive");
+    fs::create_dir_all(&pg_wal_archive)?;
+    for segment in fs::read_dir(&wal_stage)? {
+        let segment = segment?.path();
+        let name = segment.file_name().context("staged WAL segment has no filename")?;
+        fs::copy(&segment, pg_wal_archive.join(name))?;
+    }
     let shell_path = shell_quote(&final_wal.join("%f").to_string_lossy());
     let command = format!("cp -- {shell_path} %p");
     let conf = pgdata.join("postgresql.auto.conf");
@@ -166,7 +177,7 @@ pub fn restore_backup_job(
     conf.sync_all()?;
     File::create(pgdata.join("recovery.signal"))?.sync_all()?;
     sync_tree(&pgdata)?;
-    fs::rename(&pgdata, target).context("publish restored PostgreSQL data directory")?;
+    fs::rename(&pgdata, &final_target).context("publish restored PostgreSQL data directory")?;
     File::open(parent)?.sync_all()?;
     let _ = fs::remove_dir_all(&stage);
     Ok(total_bytes)
