@@ -19,8 +19,14 @@ import time
 
 
 def run(*args, env=None, seconds=20):
-    return subprocess.run(args, check=True, capture_output=True, text=True,
-                          env=env, timeout=seconds).stdout.strip()
+    result = subprocess.run(args, check=False, capture_output=True, text=True,
+                            env=env, timeout=seconds)
+    if result.returncode:
+        raise RuntimeError(
+            f"command exited {result.returncode}: {args!r}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    return result.stdout.strip()
 
 
 def wait_for(predicate, label):
