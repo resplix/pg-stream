@@ -207,12 +207,20 @@ pub fn restore_backup_job(
     writeln!(conf, "recovery_target_action = 'promote'")?;
     conf.sync_all()?;
     File::create(pgdata.join("recovery.signal"))?.sync_all()?;
+    #[cfg(unix)]
+    fs::set_permissions(
+        &pgdata,
+        fs::Permissions::from_mode(0o700),
+    )?;
     sync_tree(&pgdata)?;
     fs::rename(&pgdata, &final_target).context("publish restored PostgreSQL data directory")?;
     File::open(parent)?.sync_all()?;
     let _ = fs::remove_dir_all(&stage);
     Ok(total_bytes)
 }
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 fn relay_file(
     source: &Path,
