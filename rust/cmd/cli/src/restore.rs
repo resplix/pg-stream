@@ -205,6 +205,7 @@ pub fn restore_backup_job(
     writeln!(conf, "\nrestore_command = '{}'", command.replace('\'', "''"))?;
     writeln!(conf, "recovery_target = 'immediate'")?;
     writeln!(conf, "recovery_target_timeline = 'current'")?;
+    writeln!(conf, "recovery_target_action = 'promote'")?;
     conf.sync_all()?;
     File::create(pgdata.join("recovery.signal"))?.sync_all()?;
     sync_tree(&pgdata)?;
