@@ -26,7 +26,7 @@ pub fn restore_backup_job(
     relay_dir: &Path,
     destination_dir: &Path,
     config: Config,
-) -> Result<BackupIdentity> {
+) -> Result<u64> {
     let source = source.canonicalize().context("resolve backup-job directory")?;
     ensure!(source.is_dir(), "source must be a coordinated backup-job directory");
     match fs::symlink_metadata(target) {
@@ -58,7 +58,7 @@ pub fn restore_backup_job(
 
     let base_source = source.join("base/base.tar");
     ensure!(base_source.is_file(), "backup-job is missing base/base.tar");
-    let mut identity = relay_file(
+    let base_identity = relay_file(
         &base_source,
         &stage.join("base.tar"),
         &relay_dir.join("base"),
@@ -96,14 +96,25 @@ pub fn restore_backup_job(
     );
     let expected_count = (ready.archive_end - ready.archive_start) / first_size;
     ensure!(expected_count == segments.len() as u64, "WAL archive is incomplete");
+    let segments_per_log = (1u64 << 32) / first_size;
+    let first_segment_number = ready.archive_start / first_size;
+    let mut total_bytes = base_identity.bytes;
     let mut wal_total = 0u64;
-    for segment in segments {
+    for (index, segment) in segments.into_iter().enumerate() {
         let name = segment.file_name().context("WAL segment has no filename")?;
         let name = name.to_string_lossy();
         ensure!(
             name.len() == 24 && name.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "WAL archive contains an invalid segment filename"
         );
+        let segment_number = first_segment_number + index as u64;
+        let expected_name = format!(
+            "{:08X}{:08X}{:08X}",
+            ready.timeline,
+            segment_number / segments_per_log,
+            segment_number % segments_per_log
+        );
+        ensure!(name.eq_ignore_ascii_case(&expected_name), "WAL archive is not contiguous with ready.json");
         ensure!(fs::metadata(&segment)?.len() == first_size, "WAL segment size mismatch");
         let output = wal_stage.join(name.as_ref());
         let segment_id = name.to_ascii_lowercase();
@@ -115,7 +126,7 @@ pub fn restore_backup_job(
             config,
         )?;
         wal_total = wal_total.checked_add(result.bytes).context("WAL byte count overflow")?;
-        identity.bytes = identity.bytes.saturating_add(result.bytes);
+        total_bytes = total_bytes.checked_add(result.bytes).context("restore byte count overflow")?;
     }
     ensure!(wal_total == ready.archive_end - ready.archive_start, "WAL archive byte count mismatch");
 
@@ -151,14 +162,14 @@ pub fn restore_backup_job(
     use io::Write;
     writeln!(conf, "\nrestore_command = '{}'", command.replace('\'', "''"))?;
     writeln!(conf, "recovery_target = 'immediate'")?;
-    writeln!(conf, "recovery_target_timeline = '{}'").unwrap_or(());
+    writeln!(conf, "recovery_target_timeline = 'current'")?;
     conf.sync_all()?;
     File::create(pgdata.join("recovery.signal"))?.sync_all()?;
     sync_tree(&pgdata)?;
     fs::rename(&pgdata, target).context("publish restored PostgreSQL data directory")?;
     File::open(parent)?.sync_all()?;
     let _ = fs::remove_dir_all(&stage);
-    Ok(identity)
+    Ok(total_bytes)
 }
 
 fn relay_file(
